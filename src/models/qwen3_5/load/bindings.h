@@ -83,8 +83,9 @@ public:
     // together, which they must cover exactly. Views stay side by side as the object holds them,
     // so an Op that reads several parameters as one bank (a rank's experts, or a replica of the
     // router and shared score) reads them there.
-    [[nodiscard]] std::vector<WeightId> joint_piece(std::span<const JointPart> parts,
-                                                    std::size_t rank);
+    [[nodiscard]] std::vector<WeightId> joint_piece(
+        std::span<const JointPart> parts, std::size_t rank,
+        artifact::Residency residency = artifact::Residency::Device);
     // The same for a piece of each parameter, in one device selection: rows [begin, end) of each
     // part's own rows (a row cut, one range), or the columns of `piece.ranges` of every part (a
     // column cut). Each view takes the piece's shape; a column cut refuses a rotated or gathered

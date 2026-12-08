@@ -1070,6 +1070,60 @@ bool same_logprobs(const ninfer::GenerationResult& a, const ninfer::GenerationRe
     return true;
 }
 
+void host_tensor_parallel_test(const char* artifact) {
+    auto host = options(artifact, 3);
+    if (host.devices.size() < 2) { return; }
+    host.max_concurrency    = 1;
+    host.tensor_parallel    = true;
+    host.tensor_split.assign(host.devices.size(), 1.0);
+    if (host.tensor_split.size() == 2) { host.tensor_split[1] = 1.3; }
+    host.expert_residency   = ninfer::ExpertResidency::Host;
+    host.expert_cache_bytes = std::uint64_t{8192} << 20;
+
+    auto device = host;
+    device.expert_residency = ninfer::ExpertResidency::Device;
+    device.expert_cache_bytes.reset();
+    const auto long_prompt = tokens(1100, 4);
+    auto r                 = request(8);
+    r.execution.logprobs   = true;
+    ninfer::GenerationResult reference;
+    {
+        ninfer::Engine engine(device);
+        reference = engine.generate(engine.prepare_tokens(long_prompt), r);
+    }
+    {
+        ninfer::Engine engine(host);
+        const auto memory = engine.memory_summary();
+        check(memory.devices.size() == host.devices.size() &&
+                  memory.expert_cache_bytes > 0 &&
+                  std::all_of(memory.devices.begin(), memory.devices.end(), [](const auto& rank) {
+                      return rank.expert_cache_bytes > 0;
+                  }),
+              "Qwen4-35B-A3B host tensor split allocates cache on every device");
+        const auto result = engine.generate(engine.prepare_tokens(long_prompt), r);
+        check(same_logprobs(reference, result),
+              "Qwen4-35B-A3B host-cache tensor split matches device-resident tensor split");
+    }
+    std::cout << "HOST_TENSOR_PARALLEL cache_budget_mib=8192 devices=" << host.devices.size()
+              << '\n';
+}
+
+void host_tensor_parallel_refusal_test(const char* artifact) {
+    auto host = options(artifact);
+    if (host.devices.size() < 2) { return; }
+    host.tensor_parallel  = true;
+    host.expert_residency = ninfer::ExpertResidency::Host;
+    try {
+        ninfer::Engine engine(host);
+        check(false, "non-Qwen4-35B-A3B host tensor parallelism is refused");
+    } catch (const std::invalid_argument& error) {
+        check(std::string_view(error.what()).find("Qwen3.8-Flash-Next") != std::string_view::npos &&
+                  std::string_view(error.what()).find("--expert-residency device") !=
+                      std::string_view::npos,
+              "non-target model keeps the host tensor-parallel refusal");
+    }
+}
+
 // The loop adapter (NINFER_FLASH_NEXT_LOOP_ADAPTER, NINFER_FLASH_NEXT_LOOP_ONLY=1): one pass is the
 // base model bit for bit; the passes run the same with and without CUDA Graphs; with LoopCD a
 // prompt with thinking off runs without it -- alone, beside a prompt that runs with it in one
@@ -1347,6 +1401,17 @@ int run_test() {
     if (const char* parallel_only = std::getenv("NINFER_FLASH_NEXT_TENSOR_PARALLEL_ONLY");
         parallel_only && std::string_view(parallel_only) == "1") {
         tensor_parallel_test(artifact);
+        return failures ? 1 : 0;
+    }
+    if (const char* host_parallel_only = std::getenv("NINFER_FLASH_NEXT_HOST_TENSOR_PARALLEL_ONLY");
+        host_parallel_only && std::string_view(host_parallel_only) == "1") {
+        host_tensor_parallel_test(artifact);
+        return failures ? 1 : 0;
+    }
+    if (const char* host_refusal_only =
+            std::getenv("NINFER_FLASH_NEXT_HOST_TENSOR_PARALLEL_REFUSAL_ONLY");
+        host_refusal_only && std::string_view(host_refusal_only) == "1") {
+        host_tensor_parallel_refusal_test(artifact);
         return failures ? 1 : 0;
     }
     auto requests = cases();

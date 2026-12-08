@@ -256,7 +256,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                heads, dense FFN rows or MoE experts; head and\n"
            "                                MTP on the first (Qwen3.5-core models;\n"
            "                                the other MoE families divide only their routed\n"
-           "                                experts)\n"
+           "                                experts); Qwen4-35B-A3B also supports host GGUF\n"
+           "                                experts with --expert-cache-mib\n"
            "  --tensor-split A,B,...        relative share of each --devices entry (default:\n"
            "                                by each card's measured bandwidth and free memory)\n" +
            std::string(product::kTensorAttentionHelp) + std::string(product::kExpertPlacementHelp) +
@@ -264,7 +265,8 @@ std::string serve_usage_text(const char* argv0) {
            std::string(product::kTensorParallelPartialsHelp) +
            std::string(product::kInvariantAttentionHelp) +
            "  --expert-residency device|host|disk  MoE experts on GPU (default), in pinned\n"
-           "                                host memory, or in artifact files\n"
+           "                                host memory, or in artifact files; Qwen4-35B-A3B\n"
+           "                                supports host residency with --tensor-parallel\n"
            "  --embedding-residency auto|device|host  token embedding on GPU or in mapped\n"
            "                                pinned host memory, read in place; auto (default):\n"
            "                                host where the hybrid cache sizes the KV pool from\n"
@@ -273,7 +275,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --expert-cache-mib N|auto     persistent GPU cache (default auto); native Qwen,\n"
            "                                Gemma, Flint and DeepSeek-V4.1 allow 0 (layer\n"
            "                                banks only).\n"
-           "                                Flash-Next disk requires a nonzero cache\n" +
+           "                                Flash-Next disk requires a nonzero cache; Qwen4-35B-A3B\n"
+           "                                shares its host-expert cache across tensor ranks\n" +
            std::string(ninfer::product::kHybridExpertHelp) +
            std::string(ninfer::product::kNgramTableHelp) +
            "  --no-cuda-graph               decode without CUDA Graphs (on by default)\n"

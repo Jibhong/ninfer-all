@@ -480,7 +480,7 @@ bool one_object(const artifact::Reader& reader, const std::string& a, const std:
 // expert's projections views into it. Fills every expert's gate, up and down.
 void bind_expert_shares(Bindings& b, const TextConfig& c, const std::string& m,
                         const std::string& input, std::span<const std::uint64_t> ends,
-                        MoeWeights& out) {
+                        MoeWeights& out, artifact::Residency residency) {
     const std::uint64_t h = c.hidden_size, w = c.moe_intermediate_size;
     out.gate.resize(c.num_experts);
     out.up.resize(c.num_experts);
@@ -503,18 +503,18 @@ void bind_expert_shares(Bindings& b, const TextConfig& c, const std::string& m,
             downs.push_back({x + "down", {h, w}, {x + "product"}});
         }
         if (joint) {
-            const auto ids = b.joint_piece(gate_up, rank);
+            const auto ids = b.joint_piece(gate_up, rank, residency);
             for (std::size_t i = 0; i < ids.size() / 2; ++i) {
                 out.gate[ends[rank] + i] = ids[2 * i];
                 out.up[ends[rank] + i]   = ids[2 * i + 1];
             }
         } else {
-            const auto gate_ids = b.joint_piece(gates, rank);
-            const auto up_ids   = b.joint_piece(ups, rank);
+            const auto gate_ids = b.joint_piece(gates, rank, residency);
+            const auto up_ids   = b.joint_piece(ups, rank, residency);
             std::copy(gate_ids.begin(), gate_ids.end(), out.gate.begin() + ends[rank]);
             std::copy(up_ids.begin(), up_ids.end(), out.up.begin() + ends[rank]);
         }
-        const auto down_ids = b.joint_piece(downs, rank);
+        const auto down_ids = b.joint_piece(downs, rank, residency);
         std::copy(down_ids.begin(), down_ids.end(), out.down.begin() + ends[rank]);
     }
 }
@@ -684,7 +684,10 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& p,
         expert_input = m + "latent/input";
     }
     if (!split.empty() && !c.latent_moe) {
-        bind_expert_shares(b, c, m, input, expert_ends(c.num_experts, split), out);
+        const auto residency = b.expert_residency == ExpertResidency::Host
+                                   ? artifact::Residency::PinnedOrFiles
+                                   : artifact::Residency::Device;
+        bind_expert_shares(b, c, m, input, expert_ends(c.num_experts, split), out, residency);
     }
     for (std::uint32_t e = 0; e < c.num_experts && split.empty(); ++e) {
         const std::string x = m + "experts/" + std::to_string(e) + "/";
@@ -1439,7 +1442,9 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             throw std::invalid_argument(
                 "tensor parallelism needs one share per device rank and at least two ranks");
         }
-        if (options.experts != ExpertResidency::Device) {
+        const bool qwen4_35b_host = family == "Qwen4-35B-A3B" &&
+                        options.experts == ExpertResidency::Host;
+        if (options.experts != ExpertResidency::Device && !qwen4_35b_host) {
             throw std::invalid_argument("--tensor-parallel divides " + family +
                                         "'s layers over the devices: it needs "
                                         "--expert-residency device");
@@ -1720,6 +1725,23 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     }
     LoadOptions settled = options;
     settle_host_experts(weights, mtp_weights, bound, settled, backing);
+    if (tensor_parallel && options.experts == ExpertResidency::Host) {
+        bool pinned = settled.experts == ExpertResidency::Host;
+        const auto check_pinned = [&](const MoeWeights& moe) {
+            for (const auto* ids : {&moe.gate, &moe.up, &moe.down}) {
+                for (const WeightId id : *ids) {
+                    pinned = pinned && !bound.at(id.index).view.parts.empty();
+                }
+            }
+        };
+        for (const LayerWeights& layer : weights.layers) { check_pinned(layer.moe); }
+        if (mtp_weights) { check_pinned(mtp_weights->layer.moe); }
+        if (!pinned) {
+            throw std::invalid_argument(family + " tensor parallelism with --expert-residency host "
+                                        "requires the routed experts to fit in pinned host memory; "
+                                        "it cannot fall back to disk residency");
+        }
+    }
     auto model           = std::unique_ptr<Model>(
         new Model(std::move(config), std::move(settled), std::move(weights), std::move(stages),
                   std::move(bound), std::move(resources), std::move(info), std::move(backing)));

@@ -768,7 +768,10 @@ every layer over it (`Executor::run_tensor_segment`, `models/qwen4_exp/executor.
   with its twelve query heads (query, gate, key and value rows, the output projection's input
   columns, that head's KV pages); the indexer, with its projection, pooled keys and tail, is whole
   on each of those ranks, and they select the same blocks. The routed experts divide as whole
-  experts, a contiguous range per rank of the GGUF banks on the devices. The shared expert divides
+  experts, a contiguous range per rank of the GGUF banks on the devices by default. Qwen4-35B-A3B
+  also permits GGUF host experts: each rank's table covers only its assigned range and its share
+  of `--expert-cache-mib` caches that range's hot experts; uncached experts remain in pinned host
+  memory. Disk experts are not supported with tensor parallelism. The shared expert divides
   by its 640-wide middle: each rank holds a run of it, those rows of its gate and up and those
   values of every down row, in whole 128-row tiles of the expert matrix kernel where every rank
   gets one. Its runs even out each rank's expert rows per token (`shared_runs`): a rank's routed
@@ -858,8 +861,9 @@ every layer over it (`Executor::run_tensor_segment`, `models/qwen4_exp/executor.
   stay equal. The divided output projections, each rank's dot over its run of the shared expert's
   down rows and the FP32 sum of the expert parts round differently than one device, so logits are
   close to one device's, not identical.
-- **Refused.** Host or disk experts and native expert banks (`--expert-residency device` with GGUF
-  banks only), `--kv-resident` and `--stage-layers`.
+- **Refused.** Disk experts and native expert banks (`--expert-residency device` for those banks),
+  except Qwen4-35B-A3B's GGUF host experts with its per-device expert cache; `--kv-resident` and
+  `--stage-layers` remain refused.
 - **Measured** (2026-10-27; GSQ-RCO Q2_0 with `--no-ngram-table`, the workload of [the
   measurements above](#tensor-parallelism), against two pipeline stages and master's expert
   parallelism). It is a decode trade: every layer crosses the bus twice per step, which a long

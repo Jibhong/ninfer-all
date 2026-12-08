@@ -483,9 +483,11 @@ ExpertTable make_table(const Model& model, std::span<const WeightId> ids,
 }
 
 // Tensor parallelism: the table of the experts `rank` holds, the other entries null (never read).
-ExpertTable make_rank_table(const Model& model, std::span<const WeightId> ids, std::size_t rank) {
+ExpertTable make_rank_table(const Model& model, std::span<const WeightId> ids, std::size_t rank,
+                            bool pinned_experts = false) {
     ExpertTable out;
     std::vector<const void*> pointers(ids.size(), nullptr);
+    std::vector<const void*> device_pointers(pinned_experts ? ids.size() : 0, nullptr);
     for (std::size_t e = 0; e < ids.size(); ++e) {
         const auto& bound = model.weight(ids[e]);
         if (bound.rank != rank) { continue; }
@@ -503,11 +505,19 @@ ExpertTable make_rank_table(const Model& model, std::span<const WeightId> ids, s
                                         ": every expert of a bank must share its block type");
         }
         pointers[e] = w.qdata;
+        if (pinned_experts) {
+            const auto* alias =
+                model.pinned_device_alias(w.qdata, std::size_t(row) * std::size_t(w.n));
+            if (!alias) { throw std::runtime_error("host expert is outside the pinned block"); }
+            device_pointers[e] = alias;
+        }
         out.rows    = w.n;
     }
     out.table = std::make_shared<DeviceBuffer>(pointers.size() * sizeof(void*));
-    out.table->copy_from_host(pointers.data(), pointers.size() * sizeof(void*));
+    const auto& device_entries = pinned_experts ? device_pointers : pointers;
+    out.table->copy_from_host(device_entries.data(), device_entries.size() * sizeof(void*));
     out.pointers = std::move(pointers);
+    out.device_pointers = std::move(device_pointers);
     out.seal();
     return out;
 }
@@ -1351,6 +1361,7 @@ struct Executor::Impl {
     // rank (a stage's layers are consecutive), so one copy brings a rank's text layers home.
     std::vector<DeviceBuffer> route_blocks; // by rank
     std::vector<void*> route_records;       // by expert layer
+    std::vector<std::vector<void*>> tensor_route_records;
     std::unique_ptr<PinnedHostBuffer> route_host;
     std::uint32_t pending_routes = 0;
     bool pending_decode          = true; // they came from a decode step or verification
@@ -1600,6 +1611,17 @@ struct Executor::Impl {
         }
         const bool native_host = model.options().experts == ExpertResidency::Host &&
             std::any_of(layers.begin(), layers.end(), [](const auto& layer) { return layer.moe.native.has_value(); });
+        if (tensor_host_cache() &&
+            (native_host || options.hybrid_experts.dma_share ||
+             options.hybrid_experts.host_bytes || options.hybrid_experts.cpu_threads != 0 ||
+             options.hybrid_experts.mapped_misses || options.hybrid_experts.tail_skip_rank != 0 ||
+             options.hybrid_experts.prefill_buffers != 0 ||
+             options.hybrid_experts.adaptive_cache || options.hybrid_experts.route_bias != 0)) {
+            throw std::invalid_argument(
+                "Qwen4-35B-A3B host tensor parallelism requires GGUF host experts and the "
+                "device cache; CPU shares, miss modes, tail skipping and cache-adaptive options "
+                "are unsupported");
+        }
         if (native_host && options.sequences != 1) {
             throw std::invalid_argument("native host experts require concurrency 1");
         }
@@ -2497,11 +2519,12 @@ struct Executor::Impl {
             plan.moe.share           = true;
             plan.moe.expert_begin    = share.expert_begin;
             plan.moe.expert_end      = share.expert_end;
-            plan.moe.gate            = make_rank_table(model, banks->gate, rank);
-            plan.moe.up              = make_rank_table(model, banks->up, rank);
-            plan.moe.down            = make_rank_table(model, banks->down, rank);
-            plan.moe.device_resident   = true;
-            plan.moe.nvfp4_tc          = options.nvfp4_tc;
+            const bool pinned_experts = model.options().experts == ExpertResidency::Host;
+            plan.moe.gate = make_rank_table(model, banks->gate, rank, pinned_experts);
+            plan.moe.up   = make_rank_table(model, banks->up, rank, pinned_experts);
+            plan.moe.down = make_rank_table(model, banks->down, rank, pinned_experts);
+            plan.moe.device_resident = !pinned_experts;
+            plan.moe.nvfp4_tc = options.nvfp4_tc && !pinned_experts;
             plan.moe.shared_gate_table = make_table(model, std::span(&lw.moe.shared_gate, 1));
             plan.moe.shared_up_table   = make_table(model, std::span(&lw.moe.shared_up, 1));
             plan.moe.shared_down_table = make_table(model, std::span(&lw.moe.shared_down, 1));
@@ -3752,6 +3775,17 @@ struct Executor::Impl {
     // The text model's expert layers: its stored layers.
     [[nodiscard]] std::size_t text_experts() const noexcept { return config.num_hidden_layers; }
 
+    [[nodiscard]] bool tensor_host_cache() const noexcept {
+        return tensor() && model.options().experts == ExpertResidency::Host;
+    }
+
+    [[nodiscard]] std::size_t cache_index(std::size_t rank, std::size_t call) const {
+        if (!tensor_host_cache()) { return expert_of(call); }
+        const std::size_t layer = expert_of(call);
+        return layer == text_experts() ? device.size() * text_experts()
+                                       : rank * text_experts() + layer;
+    }
+
     // The layers whose experts the expert cache and the expert stream serve, by expert layer: the
     // stored text layers (each one's first visit's plan), then the MTP block's.
     [[nodiscard]] std::vector<std::pair<const LayerPlan*, const MoeWeights*>>
@@ -3771,26 +3805,47 @@ struct Executor::Impl {
         const std::uint64_t pairs =
             std::uint64_t(config.num_experts_per_tok) * options.prefill_chunk;
         const auto expert = expert_layers();
-        // A route record per call: every visit's, then the MTP block's, a rank's calls side by side.
-        std::vector<std::size_t> calls;
-        for (const LayerPlan& plan : layers) { calls.push_back(plan.rank); }
-        if (mtp) { calls.push_back(mtp->layer.rank); }
-        std::vector<std::size_t> on_rank(device.size(), 0);
-        for (const std::size_t rank : calls) { ++on_rank[rank]; }
-        route_blocks.resize(device.size());
-        for (std::size_t r = 0; r < device.size(); ++r) {
-            if (on_rank[r] == 0) { continue; }
-            RankBinding bind(device, r);
-            route_blocks[r] = DeviceBuffer(on_rank[r] * pairs * sizeof(std::int32_t));
-        }
-        std::fill(on_rank.begin(), on_rank.end(), 0);
-        for (const std::size_t rank : calls) {
-            route_records.push_back(static_cast<std::byte*>(route_blocks[rank].p) +
-                                    on_rank[rank]++ * pairs * sizeof(std::int32_t));
-        }
-        route_host =
-            std::make_unique<PinnedHostBuffer>(calls.size() * pairs * sizeof(std::int32_t));
         const ExpertResidency residency = model.options().experts;
+        const bool tensor_host = tensor_host_cache();
+        if (tensor_host) {
+            tensor_route_records.resize(device.size());
+            route_blocks.resize(device.size());
+            for (std::size_t rank = 0; rank < device.size(); ++rank) {
+                const std::size_t count = layers.size() +
+                    std::size_t(mtp && rank == model.head_rank());
+                RankBinding bind(device, rank);
+                route_blocks[rank] = DeviceBuffer(count * pairs * sizeof(std::int32_t));
+                auto& records = tensor_route_records[rank];
+                records.reserve(count);
+                for (std::size_t i = 0; i < count; ++i) {
+                    records.push_back(static_cast<std::byte*>(route_blocks[rank].p) +
+                                      i * pairs * sizeof(std::int32_t));
+                }
+            }
+            route_records = tensor_route_records[model.head_rank()];
+            const std::size_t count = device.size() * layers.size() + std::size_t(mtp.has_value());
+            route_host = std::make_unique<PinnedHostBuffer>(count * pairs * sizeof(std::int32_t));
+        } else {
+            // A route record per call: every visit's, then the MTP block's, a rank's calls side by side.
+            std::vector<std::size_t> calls;
+            for (const LayerPlan& plan : layers) { calls.push_back(plan.rank); }
+            if (mtp) { calls.push_back(mtp->layer.rank); }
+            std::vector<std::size_t> on_rank(device.size(), 0);
+            for (const std::size_t rank : calls) { ++on_rank[rank]; }
+            route_blocks.resize(device.size());
+            for (std::size_t r = 0; r < device.size(); ++r) {
+                if (on_rank[r] == 0) { continue; }
+                RankBinding bind(device, r);
+                route_blocks[r] = DeviceBuffer(on_rank[r] * pairs * sizeof(std::int32_t));
+            }
+            std::fill(on_rank.begin(), on_rank.end(), 0);
+            for (const std::size_t rank : calls) {
+                route_records.push_back(static_cast<std::byte*>(route_blocks[rank].p) +
+                                        on_rank[rank]++ * pairs * sizeof(std::int32_t));
+            }
+            route_host =
+                std::make_unique<PinnedHostBuffer>(calls.size() * pairs * sizeof(std::int32_t));
+        }
         const bool native_host = residency == ExpertResidency::Host &&
             std::any_of(expert.begin(), expert.end(), [](const auto& item) { return item.first->moe.native.has_value(); });
         if (native_host) {
@@ -3831,7 +3886,7 @@ struct Executor::Impl {
             }
             return;
         }
-        if (residency == ExpertResidency::Host) { allocate_slot_pools(); }
+        if (residency == ExpertResidency::Host && !tensor_host) { allocate_slot_pools(); }
         if (residency == ExpertResidency::Device ||
             (residency == ExpertResidency::Host && options.expert_cache_bytes == 0)) {
             return;
@@ -3851,7 +3906,8 @@ struct Executor::Impl {
                                                      options.expert_cache_bytes / device.size());
         }
         // Disk experts keep their per-layer residency until staged experts can enter its slots.
-        const bool staged = residency == ExpertResidency::Host && !options.hybrid_experts.mapped_misses;
+        const bool staged = residency == ExpertResidency::Host && !tensor_host &&
+                    !options.hybrid_experts.mapped_misses;
         if (staged) {
             for (auto& b : bytes) { b = b > kStagingBytes ? b - kStagingBytes : 0; }
         }
@@ -3894,18 +3950,44 @@ struct Executor::Impl {
             for (auto& b : bytes) { b /= 2; }
         }
         std::vector<ExpertCacheLayer> cache_layers;
-        for (const auto& [plan, moe] : expert) {
-            const auto bank = [](const ExpertTable& table) {
-                return ExpertBank{.expert_bytes = std::int64_t(table.rows) * table.row_bytes,
-                                  .host         = table.pointers,
-                                  .table        = table.table_p(),
-                                  .device       = table.device_pointers};
-            };
-            cache_layers.push_back(ExpertCacheLayer{.rank   = plan->rank,
-                                                    .stream = ranks[plan->rank].stream,
-                                                    .gate   = bank(plan->moe.gate),
-                                                    .up     = bank(plan->moe.up),
-                                                    .down   = bank(plan->moe.down)});
+        const auto bank = [](const ExpertTable& table) {
+            return ExpertBank{.expert_bytes = std::int64_t(table.rows) * table.row_bytes,
+                      .host         = table.pointers,
+                      .table        = table.table_p(),
+                      .device       = table.device_pointers};
+        };
+        if (tensor_host) {
+            cache_layers.reserve(device.size() * text_experts() + std::size_t(mtp.has_value()));
+            for (std::size_t rank = 0; rank < device.size(); ++rank) {
+                for (std::uint32_t layer = 0; layer < text_experts(); ++layer) {
+                    const std::size_t visit =
+                        config.loop ? config.loop->first_visit_of(layer) : layer;
+                    const LayerPlan& plan = plan_of(rank, visit);
+                    cache_layers.push_back(ExpertCacheLayer{
+                        .rank = rank,
+                        .stream = ranks[rank].stream,
+                        .gate = bank(plan.moe.gate),
+                        .up = bank(plan.moe.up),
+                        .down = bank(plan.moe.down)});
+                }
+            }
+            if (mtp) {
+                const LayerPlan& plan = mtp->layer;
+                cache_layers.push_back(ExpertCacheLayer{
+                    .rank = plan.rank,
+                    .stream = ranks[plan.rank].stream,
+                    .gate = bank(plan.moe.gate),
+                    .up = bank(plan.moe.up),
+                    .down = bank(plan.moe.down)});
+            }
+        } else {
+            for (const auto& [plan, moe] : expert) {
+                cache_layers.push_back(ExpertCacheLayer{.rank   = plan->rank,
+                                                        .stream = ranks[plan->rank].stream,
+                                                        .gate   = bank(plan->moe.gate),
+                                                        .up     = bank(plan->moe.up),
+                                                        .down   = bank(plan->moe.down)});
+            }
         }
         // The routing profile: the one given, else the one recorded on this family's release.
         std::vector<std::size_t> widths;
@@ -3918,9 +4000,27 @@ struct Executor::Impl {
             profile = builtin_expert_profile(
                 config.latent_moe ? kLatentProfileFamily : kExpertProfileFamily, widths);
         }
+        if (tensor_host && profile) {
+            std::vector<std::vector<std::uint64_t>> ranked;
+            ranked.reserve(device.size() * text_experts() + std::size_t(mtp.has_value()));
+            for (std::size_t rank = 0; rank < device.size(); ++rank) {
+                for (std::uint32_t layer = 0; layer < text_experts(); ++layer) {
+                    const std::size_t visit =
+                        config.loop ? config.loop->first_visit_of(layer) : layer;
+                    const MoePlan& plan = plan_of(rank, visit).moe;
+                    auto counts = profile->at(layer);
+                    for (std::size_t e = 0; e < counts.size(); ++e) {
+                        if (e < plan.expert_begin || e >= plan.expert_end) { counts[e] = 0; }
+                    }
+                    ranked.push_back(std::move(counts));
+                }
+            }
+            if (mtp) { ranked.push_back(profile->back()); }
+            profile = std::move(ranked);
+        }
         cache = std::make_unique<ExpertCache>(device, std::move(cache_layers), bytes,
                                               profile ? &*profile : nullptr,
-                                              expert.size() > text_experts());
+                                              mtp.has_value());
         for (std::size_t r = 0; r < bytes.size(); ++r) {
             memory.ranks[r].expert_cache_bytes += bytes[r];
         }
@@ -3932,6 +4032,7 @@ struct Executor::Impl {
     // (ops::moe_experts_gguf): through the misses' rounds or the rank's slot pool. Mapped misses
     // and a 0 MiB expert cache have no staged misses, so every such rank needs its pool.
     void require_wide_route() const {
+        if (tensor_host_cache()) { return; }
         if (model.options().experts != ExpertResidency::Host || misses) { return; }
         for (const auto& plan : layers) {
             if (plan.moe.native || plan.moe.device_resident) { continue; }
@@ -4290,14 +4391,24 @@ struct Executor::Impl {
             // nearly every expert, only counts toward the statistics.
             const bool decode = pending_decode;
             // Each visit's routes count toward its stored layer's experts.
-            if (pending_routes > 0) {
+            if (tensor_host_cache() && pending_routes > 0) {
+                for (std::size_t rank = 0; rank < device.size(); ++rank) {
+                    for (std::size_t i = 0; i < pending_route_layers; ++i) {
+                        const std::size_t offset = (rank * layers.size() + i) * pairs;
+                        cache->observe(cache_index(rank, i),
+                                       std::span(host + offset, used), decode);
+                    }
+                }
+            } else if (pending_routes > 0) {
                 for (std::size_t i = 0; i < pending_route_layers; ++i) {
                     cache->observe(expert_of(i), std::span(host + i * pairs, used), decode);
                 }
             }
             if (mtp_routes > 0) {
-                cache->observe(text_experts(),
-                               std::span(host + layers.size() * pairs,
+                const std::size_t offset =
+                    (tensor_host_cache() ? device.size() * layers.size() : layers.size()) * pairs;
+                cache->observe(cache_index(model.head_rank(), layers.size()),
+                               std::span(host + offset,
                                          std::size_t(config.num_experts_per_tok) * mtp_routes),
                                true);
             }
@@ -4315,15 +4426,26 @@ struct Executor::Impl {
         const std::uint64_t pairs =
             std::uint64_t(config.num_experts_per_tok) * options.prefill_chunk;
         auto* host = static_cast<std::int32_t*>(route_host->data());
-        for (std::size_t i = 0; i < routed;) {
-            std::size_t end = i;
-            while (end < routed && layers[end].rank == layers[i].rank) { ++end; }
-            RankBinding bind(device, layers[i].rank);
-            CUDA_CHECK(cudaMemcpy2DAsync(host + i * pairs, pairs * 4, route_records[i], pairs * 4,
-                                         std::size_t(config.num_experts_per_tok) * tokens * 4,
-                                         end - i, cudaMemcpyDeviceToHost,
-                                         ranks[layers[i].rank].stream));
-            i = end;
+        if (tensor_host_cache()) {
+            for (std::size_t rank = 0; rank < device.size(); ++rank) {
+                RankBinding bind(device, rank);
+                CUDA_CHECK(cudaMemcpy2DAsync(
+                    host + rank * layers.size() * pairs, pairs * 4,
+                    tensor_route_records[rank].front(), pairs * 4,
+                    std::size_t(config.num_experts_per_tok) * tokens * 4, routed,
+                    cudaMemcpyDeviceToHost, ranks[rank].stream));
+            }
+        } else {
+            for (std::size_t i = 0; i < routed;) {
+                std::size_t end = i;
+                while (end < routed && layers[end].rank == layers[i].rank) { ++end; }
+                RankBinding bind(device, layers[i].rank);
+                CUDA_CHECK(cudaMemcpy2DAsync(host + i * pairs, pairs * 4, route_records[i], pairs * 4,
+                                             std::size_t(config.num_experts_per_tok) * tokens * 4,
+                                             end - i, cudaMemcpyDeviceToHost,
+                                             ranks[layers[i].rank].stream));
+                i = end;
+            }
         }
         for (auto& rank : ranks) {
             RankBinding bind(device, rank.rank);
@@ -7305,8 +7427,9 @@ struct Executor::Impl {
         const std::int32_t n = run.count;
         const Tensor mixed(columns(rank.mixed, h, run.column, 2), DType::BF16, {h, n});
         // Rank 0's routes are the ones the route records keep.
-        Tensor ids(columns(first ? route_records[index] : static_cast<void*>(rank.route_ids), top,
-                           run.column, 4),
+        void* route_buffer = tensor_host_cache() ? tensor_route_records[rank.rank][index]
+                             : first ? route_records[index] : rank.route_ids;
+        Tensor ids(columns(route_buffer, top, run.column, 4),
                    DType::I32, {top, n});
         Tensor weights(columns(rank.route_weights, top, run.column, 4), DType::FP32, {top, n});
         Tensor shared(rank.route_shared + run.column, DType::FP32, {n});
@@ -9353,7 +9476,9 @@ struct Executor::Impl {
         RankState& rank           = ranks[model.head_rank()];
         const std::uint64_t top   = config.num_experts_per_tok;
         const std::uint64_t pairs = top * options.prefill_chunk;
-        auto* host = static_cast<std::int32_t*>(route_host->data()) + layers.size() * pairs +
+        const std::size_t offset =
+            (tensor_host_cache() ? device.size() * layers.size() : layers.size()) * pairs;
+        auto* host = static_cast<std::int32_t*>(route_host->data()) + offset +
                      top * mtp_routes;
         CUDA_CHECK(cudaMemcpyAsync(host, route_records[layers.size()], std::size_t(top) * n * 4,
                                    cudaMemcpyDeviceToHost, rank.stream));
@@ -11194,7 +11319,24 @@ void Executor::save_expert_profile() const {
     if (impl_->hybrid) {
         write_expert_profile(path, impl_->model.info().artifact_id, impl_->hybrid->route_counts());
     } else if (impl_->cache) {
-        write_expert_profile(path, impl_->model.info().artifact_id, impl_->cache->totals());
+        auto counts = impl_->cache->totals();
+        if (impl_->tensor_host_cache()) {
+            std::vector<std::vector<std::uint64_t>> merged;
+            merged.reserve(impl_->text_experts() + std::size_t(impl_->mtp.has_value()));
+            for (std::size_t layer = 0; layer < impl_->text_experts(); ++layer) {
+                auto total = counts[layer];
+                for (std::size_t rank = 1; rank < impl_->device.size(); ++rank) {
+                    const auto& local = counts[rank * impl_->text_experts() + layer];
+                    for (std::size_t expert = 0; expert < total.size(); ++expert) {
+                        total[expert] += local[expert];
+                    }
+                }
+                merged.push_back(std::move(total));
+            }
+            if (impl_->mtp) { merged.push_back(std::move(counts.back())); }
+            counts = std::move(merged);
+        }
+        write_expert_profile(path, impl_->model.info().artifact_id, counts);
     }
 }
 void Executor::bind_cancellation(const std::atomic<bool>* cancelled) noexcept {

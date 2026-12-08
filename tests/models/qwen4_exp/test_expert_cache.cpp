@@ -583,6 +583,57 @@ void two_ranks(int devices) {
         require(holds(cached(0, "both ranks, first"), 50) && holds(cached(1, "both ranks, second"), 60),
                 "a round over both ranks fills both");
     }
+    {
+        RankBinding bind(pair, 0);
+        Model model;
+        std::vector<std::unique_ptr<DeviceBuffer>> tables;
+        tables.reserve(6);
+        const auto owned_bank = [&](const Bank& bank, std::size_t rank) {
+            auto pointers = bank.pointers;
+            for (std::size_t expert = 0; expert < pointers.size(); ++expert) {
+                if ((expert < kExperts / 2) != (rank == 0)) { pointers[expert] = nullptr; }
+            }
+            RankBinding rank_bind(pair, rank);
+            auto table = std::make_unique<DeviceBuffer>(pointers.size() * sizeof(void*));
+            table->copy_from_host(pointers.data(), pointers.size() * sizeof(void*));
+            void* address = table->p;
+            tables.push_back(std::move(table));
+            return ExpertBank{.expert_bytes = bank.bytes,
+                              .host = std::move(pointers),
+                              .table = address};
+        };
+        std::vector<ExpertCacheLayer> owned_layers;
+        for (std::size_t rank = 0; rank < 2; ++rank) {
+            owned_layers.push_back({.rank = rank,
+                                    .stream = pair.rank(rank).stream,
+                                    .gate = owned_bank(model.g0, rank),
+                                    .up = owned_bank(model.u0, rank),
+                                    .down = owned_bank(model.d0, rank)});
+        }
+        ExpertCache owned(pair, std::move(owned_layers),
+                          std::vector<std::uint64_t>{10496, 10496});
+        require(owned.stats().slots == 2,
+                "rank-local caches allocate slots only against their owned experts");
+        std::vector<std::int32_t> routes;
+        for (int i = 0; i < 40; ++i) {
+            routes.push_back(5);
+            routes.push_back(40);
+        }
+        for (int pass = 0; pass < 4; ++pass) {
+            owned.observe(0, routes, true);
+            owned.observe(1, routes, true);
+            owned.adapt();
+        }
+        for (std::size_t rank = 0; rank < 2; ++rank) {
+            RankBinding rank_bind(pair, rank);
+            require(cudaDeviceSynchronize() == cudaSuccess, "rank-owned cache copies");
+        }
+        owned.adapt();
+        require(owned.cached(0, 0, 5) != nullptr && owned.cached(0, 0, 40) == nullptr &&
+                    owned.cached(1, 0, 5) == nullptr && owned.cached(1, 0, 40) != nullptr &&
+                    owned.stats().routes == 80,
+                "each rank caches and counts only the experts in its assigned range");
+    }
     for (std::size_t r = 0; r < 2; ++r) {
         RankBinding bind(pair, r);
         banks[3 * r].reset();
