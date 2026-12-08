@@ -684,10 +684,13 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& p,
         expert_input = m + "latent/input";
     }
     if (!split.empty() && !c.latent_moe) {
-        const auto residency = b.expert_residency == ExpertResidency::Host
-                                   ? artifact::Residency::PinnedOrFiles
-                                   : artifact::Residency::Device;
-        bind_expert_shares(b, c, m, input, expert_ends(c.num_experts, split), out, residency);
+        // The shares take the residency this call was asked for. `b` carries none of its own here
+        // (its load options are the defaults, which say Device), so its field cannot answer this.
+        const auto piece_residency = residency == ExpertResidency::Host
+                                       ? artifact::Residency::PinnedOrFiles
+                                       : artifact::Residency::Device;
+        bind_expert_shares(b, c, m, input, expert_ends(c.num_experts, split), out,
+                           piece_residency);
     }
     for (std::uint32_t e = 0; e < c.num_experts && split.empty(); ++e) {
         const std::string x = m + "experts/" + std::to_string(e) + "/";

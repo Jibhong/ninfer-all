@@ -468,7 +468,10 @@ ExpertTable make_table(const Model& model, std::span<const WeightId> ids,
         pointers.push_back(w.qdata);
         if (pinned_experts) {
             const auto* alias = model.pinned_device_alias(w.qdata, std::size_t(row) * std::size_t(w.n));
-            if (!alias) { throw std::runtime_error("host expert is outside the pinned block"); }
+            if (!alias) {
+                throw std::runtime_error(model.weight(id).name +
+                                         ": a host expert is outside the pinned block");
+            }
             device_pointers.push_back(alias);
         }
         out.rows = w.n;
@@ -508,7 +511,9 @@ ExpertTable make_rank_table(const Model& model, std::span<const WeightId> ids, s
         if (pinned_experts) {
             const auto* alias =
                 model.pinned_device_alias(w.qdata, std::size_t(row) * std::size_t(w.n));
-            if (!alias) { throw std::runtime_error("host expert is outside the pinned block"); }
+            if (!alias) {
+                throw std::runtime_error(bound.name + ": a host expert is outside the pinned block");
+            }
             device_pointers[e] = alias;
         }
         out.rows    = w.n;
