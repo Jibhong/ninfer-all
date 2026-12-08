@@ -6454,6 +6454,28 @@ struct Executor::Impl {
             }
             return;
         }
+        if (t > kVectorTokens && !m.banks().device_resident) {
+            // Host banks are read only by calls of up to kVectorTokens tokens. Tensor-parallel host
+            // experts have neither staged misses nor a slot pool (both are sized for single-rank
+            // host experts), so a wider call runs as balanced slices of that width. Each token's
+            // experts are computed as a decode step's are, so the slices change no token's result.
+            const std::int32_t groups = (t + kVectorTokens - 1) / kVectorTokens;
+            for (std::int32_t g = 0, first = 0; g < groups; ++g) {
+                const std::int32_t n = (t - first + groups - g - 1) / (groups - g);
+                auto slice_scope     = ws.scope();
+                const Tensor slice_mixed(columns(rank.mixed, h, first, 2), DType::BF16, {h, n});
+                const Tensor slice_ids(columns(ids.data, top, first, 4), DType::I32, {top, n});
+                const Tensor slice_weights(columns(weights.data, top, first, 4), DType::FP32,
+                                           {top, n});
+                const Tensor slice_shared(columns(shared.data, 1, first, 4), DType::FP32, {n});
+                Tensor slice_y(columns(rank.y, h, first, 4), DType::FP32, {h, n});
+                ops::moe_experts_gguf(slice_mixed, slice_ids, slice_weights,
+                                      with_shared != nullptr ? &slice_shared : nullptr, m.banks(),
+                                      ws, slice_y, s);
+                first += n;
+            }
+            return;
+        }
         ops::moe_experts_gguf(mixed, ids, weights, with_shared, m.banks(), ws, y, s);
     }
 
