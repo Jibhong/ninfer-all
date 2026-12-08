@@ -7472,6 +7472,27 @@ struct Executor::Impl {
                                           static_cast<std::int32_t>(m.group_begin),
                                           static_cast<std::int32_t>(m.group_end), ws, fixed, s,
                                           &rank.side);
+            } else if (n > kVectorTokens && !m.banks().device_resident) {
+                // Host banks are read only by calls of up to kVectorTokens tokens, and tensor
+                // parallelism has neither staged misses nor a slot pool. A wider run is divided
+                // into balanced slices of that width, each into its columns of the part. A token's
+                // experts are computed alone as a decode step's are, so no result changes.
+                const std::int32_t groups = (n + kVectorTokens - 1) / kVectorTokens;
+                for (std::int32_t g = 0, at = 0; g < groups; ++g) {
+                    const std::int32_t k = (n - at + groups - g - 1) / (groups - g);
+                    const Tensor slice_mixed(columns(mixed.data, h, at, 2), DType::BF16, {h, k});
+                    const Tensor slice_ids(columns(ids.data, top, at, 4), DType::I32, {top, k});
+                    const Tensor slice_weights(columns(weights.data, top, at, 4), DType::FP32,
+                                               {top, k});
+                    const Tensor slice_shared(columns(shared.data, 1, at, 4), DType::FP32, {k});
+                    Tensor slice_fixed(columns(fixed.data, h, at, 8), DType::I64, {h, k});
+                    ops::moe_experts_gguf_part(
+                        slice_mixed, slice_ids, slice_weights,
+                        with_shared != nullptr ? &slice_shared : nullptr, m.banks(),
+                        static_cast<std::int32_t>(m.expert_begin),
+                        static_cast<std::int32_t>(m.expert_end), ws, slice_fixed, s, &rank.side);
+                    at += k;
+                }
             } else {
                 ops::moe_experts_gguf_part(mixed, ids, weights, with_shared, m.banks(),
                                            static_cast<std::int32_t>(m.expert_begin),
