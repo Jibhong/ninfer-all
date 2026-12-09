@@ -750,6 +750,11 @@ at 786,432 positions, and without drafts, nothing changes
 memory goes to the expert cache, spans cost 3.7% of the prompt speed at 1,048,098 tokens and gained
 no decode speed, so they stay off there.
 
+`--kv-resident all` with host experts and the automatic expert cache does not allocate every
+position either: the planes reserve their addresses but are backed only as far as each sequence
+reaches, and the cache holds the rest of the device until it grows
+([dynamic context](qwen4-35b-a3b.md#dynamic-context-beside-the-expert-cache)).
+
 ### Sequences, KV and the context cache
 
 `--kv-dtype` stores the KV cache of the 12 sparse-attention layers in any of the ten formats the

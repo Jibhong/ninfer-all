@@ -139,6 +139,13 @@ void GrowableRegion::unmap(std::size_t offset, std::size_t bytes) {
     }
 }
 
+void GrowableRegion::unmap_all() {
+    for (std::size_t index = 0; index < handles_.size(); ++index) {
+        unmap_granule(index);
+        wanted_[index] = false;
+    }
+}
+
 bool GrowableRegion::mapped(std::size_t offset, std::size_t bytes) const noexcept {
     if (bytes == 0) { return true; }
     if (offset > bytes_ || bytes > bytes_ - offset || released_) { return false; }

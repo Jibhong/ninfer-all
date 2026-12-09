@@ -562,15 +562,23 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                        pinned_block_end_note(stored) + ", read as disk experts";
     }
     const std::string mlp_place = text.dense() ? "dense MLP" : "experts in " + expert_place;
+    const auto startup_memory = instance->executor->memory();
+    std::uint64_t kv_full = 0;
+    for (const auto& rank : startup_memory.ranks) { kv_full += rank.kv_bytes; }
+    const std::uint64_t state_bytes =
+        startup_memory.kv_grows
+            ? startup_memory.state_bytes - std::min(kv_full, startup_memory.state_bytes) +
+                  startup_memory.kv_backed_bytes
+            : startup_memory.state_bytes;
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                        "%s: %zu stage(s), prompt chunks of %u tokens, %s, n-gram table %s, state "
                        "%.0f MiB, workspace %.0f MiB, expert cache %.0f MiB, CUDA Graphs %.0f MiB",
                        family.c_str(), model->stages().stages(), executor.prefill_chunk,
                        mlp_place.c_str(),
                        table_place.c_str(),
-                       double(instance->executor->memory().state_bytes) / 1048576.0,
-                       double(instance->executor->memory().workspace_bytes) / 1048576.0,
-                       double(instance->executor->memory().expert_cache_bytes) / 1048576.0,
+                       double(state_bytes) / 1048576.0,
+                       double(startup_memory.workspace_bytes) / 1048576.0,
+                       double(startup_memory.expert_cache_bytes) / 1048576.0,
                        double(instance->executor->graph_bytes()) / 1048576.0);
     if (model->vision_overlay()) {
         publish_diagnostic(
@@ -1709,6 +1717,44 @@ struct Qwen4ExpCore::Impl {
         forget(slots[s]);
     }
 
+    // A finished conversation stays live in its slot, and beside an automatic expert cache and
+    // --kv-resident all its sequence's KV holds device memory the cache gave up as the context
+    // grew. When a request starts with the cache below the slots it reached, the idle sessions
+    // go back to the host context cache first (a failed request's slot that kept nothing, then the
+    // largest backing), until the cache is whole again; the request's own slot stays, since it is
+    // the one being resumed. A session the store cannot take is lost with its slot, as an evicted
+    // one is: its next turn prefills again.
+    void release_idle_sessions(std::uint32_t keep) {
+        auto& executor = *instance.executor;
+        if (!executor.expert_cache_below_high_water()) { return; }
+        // A slot a failed request left with no session goes first, then the largest backing: a
+        // session with nothing to keep costs nothing to lose.
+        struct Idle {
+            std::uint64_t bytes = 0;
+            std::uint32_t slot  = 0;
+            bool session        = false;
+        };
+        std::vector<Idle> idle;
+        for (std::uint32_t s = 0; s < slots.size(); ++s) {
+            if (s == keep || slots[s].request) { continue; }
+            const std::uint64_t bytes = executor.sequence_kv_backed_bytes(s);
+            if (bytes != 0) { idle.push_back({bytes, s, !slots[s].fed.empty()}); }
+        }
+        std::sort(idle.begin(), idle.end(), [](const Idle& a, const Idle& b) {
+            if (a.session != b.session) { return !a.session; }
+            return a.bytes > b.bytes;
+        });
+        for (const Idle& entry : idle) {
+            if (!executor.expert_cache_below_high_water()) { break; }
+            const std::uint32_t before = executor.expert_cache_stats().slots;
+            retire(entry.slot);
+            clear_session(entry.slot);
+            // A release that took no slot back means a live context or the device holds the
+            // memory; releasing the sessions after it would lose them for nothing.
+            if (executor.expert_cache_stats().slots <= before) { break; }
+        }
+    }
+
     // Moves queued requests into free sequences, oldest first: each into the free sequence whose
     // cached state serves the most of its prompt, else the least recently used. Returns whether
     // a request left the queue.
@@ -1830,6 +1876,9 @@ struct Qwen4ExpCore::Impl {
             // The snapshot's prefix is about to be overwritten.
             forget(slot);
         }
+        // Idle retained sessions hold the KV the expert cache gave up; give it back before this
+        // request's own context takes memory, so the cache holds what it reached at startup.
+        release_idle_sessions(s);
         executor.set_loop_cd(s, !r.loop_cd_off);
         executor.mention(r.prompt_tokens);
         slot.request     = request;
@@ -4245,9 +4294,17 @@ MemorySummary Qwen4ExpCore::memory_summary() const {
         const std::uint64_t rank_weights =
             (r < stats.device_capacity_by_rank.size() ? stats.device_capacity_by_rank[r] : 0) +
             (r == 0 ? drafter_weights : 0U);
+        // Beside a growing KV cache the sequence arena reports the bytes backed now, of the
+        // max_context-reserving capacity; the rest of the device belongs to the expert cache.
+        const std::uint64_t sequence_used =
+            memory.kv_grows
+                ? rank.state_bytes - std::min(rank.state_bytes, rank.kv_bytes) +
+                      rank.kv_backed_bytes
+                : rank.state_bytes;
         devices.push_back({.device    = impl_->device.rank(r).device,
                            .weights   = arena(rank_weights),
-                           .sequence  = arena(rank.state_bytes),
+                           .sequence  = ArenaMemorySummary{rank.state_bytes, sequence_used,
+                                                           sequence_used},
                            .workspace = arena(rank.workspace_bytes),
                            .expert_cache_bytes = rank.expert_cache_bytes});
     }

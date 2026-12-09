@@ -44,6 +44,9 @@ public:
     [[nodiscard]] bool map(std::size_t offset, std::size_t bytes, cudaStream_t zero = nullptr);
     // Unmaps the mapped granules that lie wholly inside [offset, offset + bytes).
     void unmap(std::size_t offset, std::size_t bytes);
+    // Unmaps every mapped granule: a region whose backing goes back whole, also the granule a
+    // partially backed extent last touched (which unmap's whole-inside rule leaves behind).
+    void unmap_all();
     // Whether every granule [offset, offset + bytes) touches is mapped.
     [[nodiscard]] bool mapped(std::size_t offset, std::size_t bytes) const noexcept;
     // Bytes of the granules [offset, offset + bytes) touches that are not mapped.

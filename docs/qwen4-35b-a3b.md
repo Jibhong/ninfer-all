@@ -1128,6 +1128,36 @@ experts still finish a 1,048,098-token prompt with 256 tokens sooner (368 second
 with the same tokens; at 786,432 positions MTP starts without either measure, and runs without
 drafts take neither. Every run at 1,048,098 tokens wrote the tokens of the run without drafts.
 
+### Dynamic context beside the expert cache
+
+With GGUF experts in pinned host memory (`--expert-residency host`), the KV resident on the device
+(`--kv-resident all`, the only KV mode under `--tensor-parallel`) and the automatic expert cache,
+the context-sized state is no longer allocated for the whole `--max-context` when a sequence has
+barely started. Each sparse-attention layer's K/V and scale planes and the indexer's pooled keys
+reserve their full addresses, so block tables, pointers and captured CUDA graphs stay valid, but
+only the 64-position pages a sequence reaches are backed by device memory; the rest belongs to the
+expert cache.
+
+The expert cache takes what startup leaves free. When a call needs the next pages, it gives slots
+back from the layer whose highest slot holds the least routed expert, moving a still-routed expert
+down into a free slot while one remains (the tier's decayed route counts decide "least routed"), and
+returns whole virtual-memory granules (2 MiB on most cards) to the device. A reset sequence returns
+every mapped granule, the last one a partially backed extent touched included, and the cache takes
+the memory again. A finished conversation stays live in its context-cache slot, so its sequence
+still holds the pages it reached. When a request starts with the cache below the slots it reached,
+the idle sessions go back to the host context cache first (a slot a failed request left with no
+session at once, then the largest backing), until the cache is whole or no idle slot has pages the
+device can take back; the request's own slot stays. A released conversation whose images the store holds resumes from them on its next turn (a
+turn the store cannot take prefills again), so a new conversation starts with the expert cache a
+fresh engine had. The growth stops at `--max-context`; a device that cannot supply the pages after
+the cache has given everything back reports an out-of-memory failure rather than reading unmapped
+memory.
+
+This applies to one device or `--tensor-parallel` (each rank backs its own KV heads and cache), with
+`--expert-placement hot` as well. An explicit `--expert-cache-mib N` keeps the fixed split: the
+cache is sized once and the KV is allocated whole, as before; `--kv-resident N` keeps streamed KV;
+native host experts and disk experts keep their fixed caches.
+
 ## Speed on an RTX 5090
 
 One RTX 5090 (32 GB, 600 W, its default limit; driver 595.99.02, Ryzen 9 9950X3D, PCIe 5.0 x16,

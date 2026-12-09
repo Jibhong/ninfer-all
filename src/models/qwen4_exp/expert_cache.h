@@ -94,14 +94,24 @@ public:
     void seed(const std::vector<std::vector<std::uint64_t>>& counts);
     // Every route each layer's experts took since startup.
     [[nodiscard]] std::vector<std::vector<std::uint64_t>> totals() const;
-    // The device memory of `layer`'s slots: its own block, grow's and its share of up to four
-    // lent buffers (empty until then). A table entry inside any of them is a cached expert.
+    // The device memory of `layer`'s slots: its growable block and its share of up to four lent
+    // buffers (empty until then). A table entry inside any of them is a cached expert.
     using Ranges = std::array<std::pair<std::uintptr_t, std::uintptr_t>, 6>;
     [[nodiscard]] Ranges storage(std::size_t layer) const;
-    // Once startup's allocations are done: more slots for every layer that is not full, from
-    // `bytes_by_rank`, as free slots, shared as at construction (a profile's ranking continues
-    // where construction stopped). Returns the bytes each rank gave. At most once.
+    // More slots for every layer that is not full, from `bytes_by_rank`, as free slots, shared as
+    // at construction (a profile's ranking continues where construction stopped). Returns the
+    // bytes each rank gave. Called once after startup, and again whenever growing KV gives memory
+    // back; the lent buffers keep their slot indices across it.
     std::vector<std::uint64_t> grow(std::span<const std::uint64_t> bytes_by_rank);
+    // Growing KV asks `rank` for `bytes`: slots leave from the top of the layers whose expert
+    // there is the least routed (moved down into a free slot when one is left), their memory
+    // returns to the device. Between passes: the rank's streams are drained first. Returns the
+    // bytes the region actually gave back (whole granules of the slot space).
+    std::uint64_t shrink(std::size_t rank, std::uint64_t bytes);
+    // Whether the cache holds fewer slots than it has reached since its construction: growing KV
+    // has taken the rest (shrink), and freeing the sequences that hold it (a reset) grows the
+    // slots back.
+    [[nodiscard]] bool below_high_water() const noexcept;
 
     // Device buffers of a rank that only wide calls write, between decode passes.
     struct Loan {
@@ -173,10 +183,15 @@ private:
         cudaEvent_t done    = nullptr;
     };
     std::vector<Copy> copies_;          // a round's copies in flight
+    // The most slots the cache has held: construction's, then grow's (a lent buffer's included).
+    std::uint32_t high_water_ = 0;
     // The last round's swaps that no pass has started yet, best gain first.
     std::vector<ExpertTier::Swap> queued_;
     std::size_t mtp_ = ~std::size_t{0}; // the MTP block's layer, which the draft reads
     std::vector<std::vector<std::uint64_t>> profile_; // construction's, which grow continues
+    // Whether decode or verification routes have reached the tier: before that, shrink ranks
+    // held experts by the routing profile.
+    bool learned_ = false;
     // By rank: events of landed copies, reused on that rank's side stream (CUDA records an event
     // only on a stream of the device it was made on).
     std::vector<std::vector<cudaEvent_t>> spare_;

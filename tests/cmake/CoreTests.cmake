@@ -49,6 +49,10 @@ ninfer_add_test(ninfer_vmm_graph_remap_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_vmm_graph_remap.cu"
   LIBRARIES ninfer_core CUDA::cuda_driver)
 
+ninfer_add_test(ninfer_growable_region_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_growable_region.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_evictable_kv_pool_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_evictable_kv_pool.cu"
   LIBRARIES ninfer_core CUDA::cuda_driver)

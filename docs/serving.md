@@ -1000,7 +1000,14 @@ counts, the last of each with its duration and the bytes it moved (`state_bytes`
 ### Slots
 
 A slot is one private context-cache cell: the place a finished conversation is retained so its next
-turn reuses the cached prefix. There are `--max-private-continuations` slots. `GET /slots` lists them
+turn reuses the cached prefix. There are `--max-private-continuations` slots. With Qwen4's dynamic
+context ([dynamic context](qwen4-35b-a3b.md#dynamic-context-beside-the-expert-cache)), an idle
+slot's sequence also holds the device KV that the expert cache gave up as its conversation grew; a
+request that starts while the cache is below the slots it reached releases idle slots to the host
+context cache, largest backing first, until the cache is whole or no idle slot has pages to give
+back. A released session the store holds
+resumes from its images on its next matching prompt; one the store could not take prefills again.
+Either way `GET /slots` no longer reports it retained under that slot. `GET /slots` lists the slots
 like llama.cpp's endpoint and reads only published state, so it never waits on the GPU:
 
 ```json
