@@ -1430,8 +1430,8 @@ struct Executor::Impl {
     // them back, the next decode pass returns them. lent_ranks: the ranks with a lent buffer.
     bool pools_lent = false;
     std::vector<unsigned char> lent_ranks;
-    // A narrow wide call's pinned entry tables, one per rank (the ranks stage side by side).
-    std::vector<std::unique_ptr<PinnedHostBuffer>> slot_entries;
+    // A narrow wide call's pinned entry table: the rank's layers run one at a time.
+    std::unique_ptr<PinnedHostBuffer> slot_entries;
     // Wide host calls of at least kPrefetchTokens touch nearly every expert of a layer: every
     // expert the cache lacks is copied into the pool on the transfer stream while the layers
     // before run, without waiting for the layer's routes. Two pinned entry tables alternate.
@@ -4245,11 +4245,7 @@ struct Executor::Impl {
                 memory.ranks[r].workspace_bytes += buffer.storage.bytes + buffer.tables.bytes;
             }
         }
-        slot_entries.assign(device.size(), nullptr);
-        for (std::size_t r = 0; r < device.size(); ++r) {
-            if (slot_pools[r].slots == 0) { continue; }
-            slot_entries[r] = std::make_unique<PinnedHostBuffer>(3 * bank_width * sizeof(void*));
-        }
+        slot_entries = std::make_unique<PinnedHostBuffer>(3 * bank_width * sizeof(void*));
         prefetches.resize(device.size());
         for (std::size_t r = 0; r < device.size(); ++r) {
             if (slot_pools[r].slots == 0) { continue; }
@@ -6138,7 +6134,7 @@ struct Executor::Impl {
             if (e >= 0 && std::size_t(e) < experts) { routed[e] = 1; }
         }
         if (pool.slots < experts) { return false; }
-        auto* entries     = static_cast<const void**>(slot_entries[rank.rank]->data());
+        auto* entries     = static_cast<const void**>(slot_entries->data());
         const auto wanted = [&](std::size_t e) { return routed[e] != 0; };
         stage_pool(pool, pool.buffers[0], m, cache_index(rank.rank, index), wanted, entries, s);
         CUDA_CHECK(cudaMemcpyAsync(pool.buffers[0].tables.p, entries, 3 * experts * sizeof(void*),
