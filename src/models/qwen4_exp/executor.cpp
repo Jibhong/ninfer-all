@@ -64,12 +64,14 @@
 #include "ninfer/ops/speculative_round.h"
 #include "ninfer/ops/weight_input.h"
 #include "ops/common/device_tier.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <map>
@@ -468,7 +470,10 @@ ExpertTable make_table(const Model& model, std::span<const WeightId> ids,
         pointers.push_back(w.qdata);
         if (pinned_experts) {
             const auto* alias = model.pinned_device_alias(w.qdata, std::size_t(row) * std::size_t(w.n));
-            if (!alias) { throw std::runtime_error("host expert is outside the pinned block"); }
+            if (!alias) {
+                throw std::runtime_error(model.weight(id).name +
+                                         ": a host expert is outside the pinned block");
+            }
             device_pointers.push_back(alias);
         }
         out.rows = w.n;
@@ -483,9 +488,11 @@ ExpertTable make_table(const Model& model, std::span<const WeightId> ids,
 }
 
 // Tensor parallelism: the table of the experts `rank` holds, the other entries null (never read).
-ExpertTable make_rank_table(const Model& model, std::span<const WeightId> ids, std::size_t rank) {
+ExpertTable make_rank_table(const Model& model, std::span<const WeightId> ids, std::size_t rank,
+                            bool pinned_experts = false) {
     ExpertTable out;
     std::vector<const void*> pointers(ids.size(), nullptr);
+    std::vector<const void*> device_pointers(pinned_experts ? ids.size() : 0, nullptr);
     for (std::size_t e = 0; e < ids.size(); ++e) {
         const auto& bound = model.weight(ids[e]);
         if (bound.rank != rank) { continue; }
@@ -503,11 +510,21 @@ ExpertTable make_rank_table(const Model& model, std::span<const WeightId> ids, s
                                         ": every expert of a bank must share its block type");
         }
         pointers[e] = w.qdata;
+        if (pinned_experts) {
+            const auto* alias =
+                model.pinned_device_alias(w.qdata, std::size_t(row) * std::size_t(w.n));
+            if (!alias) {
+                throw std::runtime_error(bound.name + ": a host expert is outside the pinned block");
+            }
+            device_pointers[e] = alias;
+        }
         out.rows    = w.n;
     }
     out.table = std::make_shared<DeviceBuffer>(pointers.size() * sizeof(void*));
-    out.table->copy_from_host(pointers.data(), pointers.size() * sizeof(void*));
+    const auto& device_entries = pinned_experts ? device_pointers : pointers;
+    out.table->copy_from_host(device_entries.data(), device_entries.size() * sizeof(void*));
     out.pointers = std::move(pointers);
+    out.device_pointers = std::move(device_pointers);
     out.seal();
     return out;
 }
@@ -619,11 +636,14 @@ struct MoePlan {
     // Device banks or disk experts' device slots, with zeros after the down banks; host experts
     // are read across the bus.
     bool device_resident = false;
-    // Tensor parallelism: the routed experts [expert_begin, expert_end) the rank holds, the only
-    // entries of its tables that are set; the shared expert's tables hold the rank's run of it. A
-    // latent MoE's rank holds the layer's groups [group_begin, group_end) and the experts they
-    // label (LatentWeights).
-    bool share = false;
+    // Tensor parallelism: the routed experts [expert_begin, expert_end) a contiguous split gives
+    // the rank, the only entries of its tables that are set. A hot placement's set is scattered:
+    // `hot` then asks the part's keep kernel to read `held`, 1 for each expert this rank holds and
+    // 0 for another rank's, on the rank's device. The shared expert's tables hold the rank's run
+    // of it; a latent MoE's rank holds the layer's groups [group_begin, group_end) and the
+    // experts they label (LatentWeights).
+    bool hot = false;
+    std::shared_ptr<DeviceBuffer> held;
     std::uint32_t expert_begin = 0, expert_end = 0;
     std::uint32_t group_begin = 0, group_end = 0;
     bool iq1m_matrix = true; // ExecutorOptions::iq1m_matrix
@@ -1351,6 +1371,7 @@ struct Executor::Impl {
     // rank (a stage's layers are consecutive), so one copy brings a rank's text layers home.
     std::vector<DeviceBuffer> route_blocks; // by rank
     std::vector<void*> route_records;       // by expert layer
+    std::vector<std::vector<void*>> tensor_route_records;
     std::unique_ptr<PinnedHostBuffer> route_host;
     std::uint32_t pending_routes = 0;
     bool pending_decode          = true; // they came from a decode step or verification
@@ -1384,9 +1405,10 @@ struct Executor::Impl {
 
     // Host-resident experts, wide calls: a layer's routed experts that the cache does not hold are
     // copied into device slots and the matrix kernel reads them there; one pool and one set of
-    // tables per rank, whose layers run one at a time.
-    // The pool holds a bank per projection laid out as the host's: expert e at e times the
-    // layer's matrix bytes, so experts adjacent on the host cross the bus in one copy.
+    // tables per rank, whose layers run one at a time. A tensor split's pool holds only the experts
+    // its rank owns, packed in expert order; the other ranks' entries stay null.
+    // The pool holds a bank per projection: a wanted expert at its packed slot times the layer's
+    // matrix bytes, so experts adjacent on the host cross the bus in one copy.
     struct SlotPool {
         struct Buffer {
             DeviceBuffer storage; // gate, up and down banks, zeroed when allocated
@@ -1394,7 +1416,9 @@ struct Executor::Impl {
         };
 
         std::array<std::uint64_t, 3> offset{}; // of each bank in a buffer's storage
-        std::uint32_t slots = 0;               // experts a buffer holds: all of a layer's, or none
+        // Experts a buffer holds: all of a layer's, or (a tensor split's rank) those the rank
+        // holds. None if the pool could not be allocated.
+        std::uint32_t slots = 0;
         // One buffer, or two that consecutive layers alternate between, so that a wide call's
         // copies of the next layer run while this layer's experts do.
         std::vector<Buffer> buffers;
@@ -1406,6 +1430,7 @@ struct Executor::Impl {
     // them back, the next decode pass returns them. lent_ranks: the ranks with a lent buffer.
     bool pools_lent = false;
     std::vector<unsigned char> lent_ranks;
+    // A narrow wide call's pinned entry table: the rank's layers run one at a time.
     std::unique_ptr<PinnedHostBuffer> slot_entries;
     // Wide host calls of at least kPrefetchTokens touch nearly every expert of a layer: every
     // expert the cache lacks is copied into the pool on the transfer stream while the layers
@@ -1600,6 +1625,17 @@ struct Executor::Impl {
         }
         const bool native_host = model.options().experts == ExpertResidency::Host &&
             std::any_of(layers.begin(), layers.end(), [](const auto& layer) { return layer.moe.native.has_value(); });
+        if (tensor_host_cache() &&
+            (native_host || options.hybrid_experts.dma_share ||
+             options.hybrid_experts.host_bytes || options.hybrid_experts.cpu_threads != 0 ||
+             options.hybrid_experts.mapped_misses || options.hybrid_experts.tail_skip_rank != 0 ||
+             options.hybrid_experts.prefill_buffers != 0 ||
+             options.hybrid_experts.adaptive_cache || options.hybrid_experts.route_bias != 0)) {
+            throw std::invalid_argument(
+                "Qwen4-35B-A3B host tensor parallelism requires GGUF host experts and the "
+                "device cache; CPU shares, miss modes, tail skipping and cache-adaptive options "
+                "are unsupported");
+        }
         if (native_host && options.sequences != 1) {
             throw std::invalid_argument("native host experts require concurrency 1");
         }
@@ -2494,17 +2530,29 @@ struct Executor::Impl {
                                             {3, static_cast<std::int32_t>(experts)}, DType::FP32);
         }
         if (banks != nullptr) {
-            plan.moe.share           = true;
-            plan.moe.expert_begin    = share.expert_begin;
-            plan.moe.expert_end      = share.expert_end;
-            plan.moe.gate            = make_rank_table(model, banks->gate, rank);
-            plan.moe.up              = make_rank_table(model, banks->up, rank);
-            plan.moe.down            = make_rank_table(model, banks->down, rank);
-            plan.moe.device_resident   = true;
-            plan.moe.nvfp4_tc          = options.nvfp4_tc;
+            plan.moe.expert_begin = share.expert_begin;
+            plan.moe.expert_end   = share.expert_end;
+            plan.moe.hot = model.options().expert_placement == ExpertPlacement::Hot;
+            const bool pinned_experts = model.options().experts == ExpertResidency::Host;
+            plan.moe.gate = make_rank_table(model, banks->gate, rank, pinned_experts);
+            plan.moe.up   = make_rank_table(model, banks->up, rank, pinned_experts);
+            plan.moe.down = make_rank_table(model, banks->down, rank, pinned_experts);
+            plan.moe.device_resident = !pinned_experts;
+            plan.moe.nvfp4_tc = options.nvfp4_tc && !pinned_experts;
             plan.moe.shared_gate_table = make_table(model, std::span(&lw.moe.shared_gate, 1));
             plan.moe.shared_up_table   = make_table(model, std::span(&lw.moe.shared_up, 1));
             plan.moe.shared_down_table = make_table(model, std::span(&lw.moe.shared_down, 1));
+            if (plan.moe.hot && !lw.moe.latent && !plan.moe.gate.pointers.empty()) {
+                // The rank's hot set, which the part's keep kernel reads.
+                const auto& owned = plan.moe.gate.pointers;
+                std::vector<std::int32_t> flags(owned.size(), 0);
+                for (std::size_t e = 0; e < owned.size(); ++e) {
+                    flags[e] = owned[e] != nullptr ? 1 : 0;
+                }
+                plan.moe.held = std::make_shared<DeviceBuffer>(flags.size() * sizeof(std::int32_t));
+                plan.moe.held->copy_from_host(flags.data(),
+                                              flags.size() * sizeof(std::int32_t));
+            }
             if (lw.moe.latent) {
                 plan.moe.group_begin = lw.moe.latent->group_begin;
                 plan.moe.group_end   = lw.moe.latent->group_end;
@@ -2656,11 +2704,17 @@ struct Executor::Impl {
                               ops::moe_route_workspace_bytes(t, experts)});
         }
         if (tensor() && !config.dense()) {
-            // A rank's experts' fixed-point part, held beside the part's own workspace.
-            bytes = std::max(
-                bytes, ops::moe_experts_gguf_part_workspace_bytes(hidden, experts, t,
-                                                                  config.expert_output_scales) +
-                           round_up(std::uint64_t(config.hidden_size) * t * 8));
+            // A rank's experts' fixed-point part, held beside the part's own workspace; a hot
+            // placement also holds the call's ids with the other ranks' experts marked -1.
+            std::uint64_t extra = round_up(std::uint64_t(config.hidden_size) * t * 8);
+            if (model.options().expert_placement == ExpertPlacement::Hot) {
+                extra += round_up(std::uint64_t(config.num_experts_per_tok) * t * 4);
+            }
+            const std::uint64_t part =
+                ops::moe_experts_gguf_part_workspace_bytes(hidden, experts, t,
+                                                           config.expert_output_scales) +
+                extra;
+            bytes = std::max<std::uint64_t>(bytes, part);
         }
         if (chunks > 1) { bytes = std::max(bytes, group_workspace(group_tokens(chunks))); }
         if (lent && rank == 0) { bytes = std::max(bytes, vision_window); }
@@ -3752,6 +3806,17 @@ struct Executor::Impl {
     // The text model's expert layers: its stored layers.
     [[nodiscard]] std::size_t text_experts() const noexcept { return config.num_hidden_layers; }
 
+    [[nodiscard]] bool tensor_host_cache() const noexcept {
+        return tensor() && model.options().experts == ExpertResidency::Host;
+    }
+
+    [[nodiscard]] std::size_t cache_index(std::size_t rank, std::size_t call) const {
+        if (!tensor_host_cache()) { return expert_of(call); }
+        const std::size_t layer = expert_of(call);
+        return layer == text_experts() ? device.size() * text_experts()
+                                       : rank * text_experts() + layer;
+    }
+
     // The layers whose experts the expert cache and the expert stream serve, by expert layer: the
     // stored text layers (each one's first visit's plan), then the MTP block's.
     [[nodiscard]] std::vector<std::pair<const LayerPlan*, const MoeWeights*>>
@@ -3771,26 +3836,47 @@ struct Executor::Impl {
         const std::uint64_t pairs =
             std::uint64_t(config.num_experts_per_tok) * options.prefill_chunk;
         const auto expert = expert_layers();
-        // A route record per call: every visit's, then the MTP block's, a rank's calls side by side.
-        std::vector<std::size_t> calls;
-        for (const LayerPlan& plan : layers) { calls.push_back(plan.rank); }
-        if (mtp) { calls.push_back(mtp->layer.rank); }
-        std::vector<std::size_t> on_rank(device.size(), 0);
-        for (const std::size_t rank : calls) { ++on_rank[rank]; }
-        route_blocks.resize(device.size());
-        for (std::size_t r = 0; r < device.size(); ++r) {
-            if (on_rank[r] == 0) { continue; }
-            RankBinding bind(device, r);
-            route_blocks[r] = DeviceBuffer(on_rank[r] * pairs * sizeof(std::int32_t));
-        }
-        std::fill(on_rank.begin(), on_rank.end(), 0);
-        for (const std::size_t rank : calls) {
-            route_records.push_back(static_cast<std::byte*>(route_blocks[rank].p) +
-                                    on_rank[rank]++ * pairs * sizeof(std::int32_t));
-        }
-        route_host =
-            std::make_unique<PinnedHostBuffer>(calls.size() * pairs * sizeof(std::int32_t));
         const ExpertResidency residency = model.options().experts;
+        const bool tensor_host = tensor_host_cache();
+        if (tensor_host) {
+            tensor_route_records.resize(device.size());
+            route_blocks.resize(device.size());
+            for (std::size_t rank = 0; rank < device.size(); ++rank) {
+                const std::size_t count = layers.size() +
+                    std::size_t(mtp && rank == model.head_rank());
+                RankBinding bind(device, rank);
+                route_blocks[rank] = DeviceBuffer(count * pairs * sizeof(std::int32_t));
+                auto& records = tensor_route_records[rank];
+                records.reserve(count);
+                for (std::size_t i = 0; i < count; ++i) {
+                    records.push_back(static_cast<std::byte*>(route_blocks[rank].p) +
+                                      i * pairs * sizeof(std::int32_t));
+                }
+            }
+            route_records = tensor_route_records[model.head_rank()];
+            const std::size_t count = device.size() * layers.size() + std::size_t(mtp.has_value());
+            route_host = std::make_unique<PinnedHostBuffer>(count * pairs * sizeof(std::int32_t));
+        } else {
+            // A route record per call: every visit's, then the MTP block's, a rank's calls side by side.
+            std::vector<std::size_t> calls;
+            for (const LayerPlan& plan : layers) { calls.push_back(plan.rank); }
+            if (mtp) { calls.push_back(mtp->layer.rank); }
+            std::vector<std::size_t> on_rank(device.size(), 0);
+            for (const std::size_t rank : calls) { ++on_rank[rank]; }
+            route_blocks.resize(device.size());
+            for (std::size_t r = 0; r < device.size(); ++r) {
+                if (on_rank[r] == 0) { continue; }
+                RankBinding bind(device, r);
+                route_blocks[r] = DeviceBuffer(on_rank[r] * pairs * sizeof(std::int32_t));
+            }
+            std::fill(on_rank.begin(), on_rank.end(), 0);
+            for (const std::size_t rank : calls) {
+                route_records.push_back(static_cast<std::byte*>(route_blocks[rank].p) +
+                                        on_rank[rank]++ * pairs * sizeof(std::int32_t));
+            }
+            route_host =
+                std::make_unique<PinnedHostBuffer>(calls.size() * pairs * sizeof(std::int32_t));
+        }
         const bool native_host = residency == ExpertResidency::Host &&
             std::any_of(expert.begin(), expert.end(), [](const auto& item) { return item.first->moe.native.has_value(); });
         if (native_host) {
@@ -3851,7 +3937,8 @@ struct Executor::Impl {
                                                      options.expert_cache_bytes / device.size());
         }
         // Disk experts keep their per-layer residency until staged experts can enter its slots.
-        const bool staged = residency == ExpertResidency::Host && !options.hybrid_experts.mapped_misses;
+        const bool staged = residency == ExpertResidency::Host && !tensor_host &&
+                    !options.hybrid_experts.mapped_misses;
         if (staged) {
             for (auto& b : bytes) { b = b > kStagingBytes ? b - kStagingBytes : 0; }
         }
@@ -3894,18 +3981,44 @@ struct Executor::Impl {
             for (auto& b : bytes) { b /= 2; }
         }
         std::vector<ExpertCacheLayer> cache_layers;
-        for (const auto& [plan, moe] : expert) {
-            const auto bank = [](const ExpertTable& table) {
-                return ExpertBank{.expert_bytes = std::int64_t(table.rows) * table.row_bytes,
-                                  .host         = table.pointers,
-                                  .table        = table.table_p(),
-                                  .device       = table.device_pointers};
-            };
-            cache_layers.push_back(ExpertCacheLayer{.rank   = plan->rank,
-                                                    .stream = ranks[plan->rank].stream,
-                                                    .gate   = bank(plan->moe.gate),
-                                                    .up     = bank(plan->moe.up),
-                                                    .down   = bank(plan->moe.down)});
+        const auto bank = [](const ExpertTable& table) {
+            return ExpertBank{.expert_bytes = std::int64_t(table.rows) * table.row_bytes,
+                      .host         = table.pointers,
+                      .table        = table.table_p(),
+                      .device       = table.device_pointers};
+        };
+        if (tensor_host) {
+            cache_layers.reserve(device.size() * text_experts() + std::size_t(mtp.has_value()));
+            for (std::size_t rank = 0; rank < device.size(); ++rank) {
+                for (std::uint32_t layer = 0; layer < text_experts(); ++layer) {
+                    const std::size_t visit =
+                        config.loop ? config.loop->first_visit_of(layer) : layer;
+                    const LayerPlan& plan = plan_of(rank, visit);
+                    cache_layers.push_back(ExpertCacheLayer{
+                        .rank = rank,
+                        .stream = ranks[rank].stream,
+                        .gate = bank(plan.moe.gate),
+                        .up = bank(plan.moe.up),
+                        .down = bank(plan.moe.down)});
+                }
+            }
+            if (mtp) {
+                const LayerPlan& plan = mtp->layer;
+                cache_layers.push_back(ExpertCacheLayer{
+                    .rank = plan.rank,
+                    .stream = ranks[plan.rank].stream,
+                    .gate = bank(plan.moe.gate),
+                    .up = bank(plan.moe.up),
+                    .down = bank(plan.moe.down)});
+            }
+        } else {
+            for (const auto& [plan, moe] : expert) {
+                cache_layers.push_back(ExpertCacheLayer{.rank   = plan->rank,
+                                                        .stream = ranks[plan->rank].stream,
+                                                        .gate   = bank(plan->moe.gate),
+                                                        .up     = bank(plan->moe.up),
+                                                        .down   = bank(plan->moe.down)});
+            }
         }
         // The routing profile: the one given, else the one recorded on this family's release.
         std::vector<std::size_t> widths;
@@ -3918,13 +4031,45 @@ struct Executor::Impl {
             profile = builtin_expert_profile(
                 config.latent_moe ? kLatentProfileFamily : kExpertProfileFamily, widths);
         }
+        if (tensor_host && profile) {
+            std::vector<std::vector<std::uint64_t>> ranked;
+            ranked.reserve(device.size() * text_experts() + std::size_t(mtp.has_value()));
+            for (std::size_t rank = 0; rank < device.size(); ++rank) {
+                for (std::uint32_t layer = 0; layer < text_experts(); ++layer) {
+                    const std::size_t visit =
+                        config.loop ? config.loop->first_visit_of(layer) : layer;
+                    const MoePlan& plan = plan_of(rank, visit).moe;
+                    auto counts = profile->at(layer);
+                    for (std::size_t e = 0; e < counts.size(); ++e) {
+                        if (e >= plan.gate.pointers.size() ||
+                            plan.gate.pointers[e] == nullptr) {
+                            counts[e] = 0;
+                        }
+                    }
+                    ranked.push_back(std::move(counts));
+                }
+            }
+            if (mtp) { ranked.push_back(profile->back()); }
+            profile = std::move(ranked);
+        }
         cache = std::make_unique<ExpertCache>(device, std::move(cache_layers), bytes,
                                               profile ? &*profile : nullptr,
-                                              expert.size() > text_experts());
+                                              mtp.has_value());
         for (std::size_t r = 0; r < bytes.size(); ++r) {
             memory.ranks[r].expert_cache_bytes += bytes[r];
         }
         if (profile) { cache->seed(*profile); }
+        if (tensor_host) {
+            // A wide prompt call may put an expert it copies anyway into a free slot of its rank's
+            // cache, as single-device host experts' misses do (ExpertCache::admit_free).
+            for (std::size_t rank = 0; rank < device.size(); ++rank) {
+                for (std::uint32_t layer = 0; layer < text_experts(); ++layer) {
+                    const std::size_t visit =
+                        config.loop ? config.loop->first_visit_of(layer) : layer;
+                    cache->hand_over(cache_index(rank, visit));
+                }
+            }
+        }
         if (staged) { allocate_misses(); }
     }
 
@@ -3932,6 +4077,7 @@ struct Executor::Impl {
     // (ops::moe_experts_gguf): through the misses' rounds or the rank's slot pool. Mapped misses
     // and a 0 MiB expert cache have no staged misses, so every such rank needs its pool.
     void require_wide_route() const {
+        if (tensor_host_cache()) { return; }
         if (model.options().experts != ExpertResidency::Host || misses) { return; }
         for (const auto& plan : layers) {
             if (plan.moe.native || plan.moe.device_resident) { continue; }
@@ -4049,9 +4195,11 @@ struct Executor::Impl {
     // One slot per expert on every rank, sized for its layers' widest projections, when half the
     // free memory holds them, and a second such buffer when half holds both and two are wanted:
     // --expert-prefill-buffers 2, or by default with the automatic expert cache, which holds both
-    // between prompts. The expert cache takes what is left.
+    // between prompts. The expert cache takes what is left. A tensor split's rank holds only its
+    // own experts of each layer (a contiguous run or a hot set), so its pool holds that many.
     void allocate_slot_pools() {
-        const std::size_t experts = config.num_experts;
+        const bool tensor_host = tensor_host_cache();
+        const std::size_t bank_width = config.num_experts;
         const std::uint32_t wanted =
             options.hybrid_experts.prefill_buffers != 0 ? options.hybrid_experts.prefill_buffers
             : options.expert_cache_bytes == ExecutorOptions::kAutoExpertCache ? 2
@@ -4059,34 +4207,45 @@ struct Executor::Impl {
         slot_pools.resize(device.size());
         for (std::size_t r = 0; r < device.size(); ++r) {
             std::array<std::uint64_t, 3> widest{};
-            for (const auto& plan : layers) {
-                if (plan.rank != r) { continue; }
-                const ExpertTable* tables[3] = {&plan.moe.gate, &plan.moe.up, &plan.moe.down};
+            std::size_t held = 0;
+            const auto consider = [&](const MoePlan& moe) {
+                if (moe.native || moe.device_resident) { return; }
+                const ExpertTable* tables[3] = {&moe.gate, &moe.up, &moe.down};
                 for (int k = 0; k < 3; ++k) {
                     widest[k] = std::max<std::uint64_t>(widest[k], std::uint64_t(tables[k]->rows) *
                                                                        tables[k]->row_bytes);
                 }
+                std::size_t mine = 0;
+                for (const void* pointer : moe.gate.pointers) { mine += pointer != nullptr ? 1 : 0; }
+                held = std::max(held, mine);
+            };
+            if (tensor_host) {
+                for (std::size_t i = 0; i < layers.size(); ++i) { consider(plan_of(r, i).moe); }
+            } else {
+                for (const LayerPlan& plan : layers) {
+                    if (plan.rank == r) { consider(plan.moe); }
+                }
             }
-            if (widest[0] == 0) { continue; }
+            if (widest[0] == 0 || held == 0) { continue; }
             SlotPool& pool = slot_pools[r];
-            pool.offset    = {0, round_up(experts * widest[0]),
-                              round_up(experts * widest[0]) + round_up(experts * widest[1])};
+            pool.offset    = {0, round_up(held * widest[0]),
+                              round_up(held * widest[0]) + round_up(held * widest[1])};
             RankBinding bind(device, r);
             std::size_t free_bytes = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
             // Zeros follow the last down in its bank: the matrix kernel reads past a down.
-            const std::uint64_t bytes = pool.offset[2] + round_up(experts * widest[2] + kSlotTail);
+            const std::uint64_t bytes = pool.offset[2] + round_up(held * widest[2] + kSlotTail);
             if (bytes > free_bytes / 2) { continue; }
-            pool.slots = static_cast<std::uint32_t>(experts);
+            pool.slots = static_cast<std::uint32_t>(held);
             pool.buffers.resize(wanted == 2 && 2 * bytes <= free_bytes / 2 ? 2 : 1);
             for (auto& buffer : pool.buffers) {
                 buffer.storage = DeviceBuffer(bytes);
                 CUDA_CHECK(ninfer::fill_and_wait(buffer.storage.p, 0, buffer.storage.bytes));
-                buffer.tables = DeviceBuffer(3 * experts * sizeof(void*));
+                buffer.tables = DeviceBuffer(3 * bank_width * sizeof(void*));
                 memory.ranks[r].workspace_bytes += buffer.storage.bytes + buffer.tables.bytes;
             }
         }
-        slot_entries = std::make_unique<PinnedHostBuffer>(3 * experts * sizeof(void*));
+        slot_entries = std::make_unique<PinnedHostBuffer>(3 * bank_width * sizeof(void*));
         prefetches.resize(device.size());
         for (std::size_t r = 0; r < device.size(); ++r) {
             if (slot_pools[r].slots == 0) { continue; }
@@ -4099,7 +4258,7 @@ struct Executor::Impl {
                     cudaEventCreateWithFlags(&prefetch.buffers[b].free, cudaEventDisableTiming));
             }
             for (auto& entries : prefetch.entries) {
-                entries = std::make_unique<PinnedHostBuffer>(3 * experts * sizeof(void*));
+                entries = std::make_unique<PinnedHostBuffer>(3 * bank_width * sizeof(void*));
             }
             for (cudaEvent_t& copied : prefetch.copied) {
                 CUDA_CHECK(cudaEventCreateWithFlags(&copied, cudaEventDisableTiming));
@@ -4109,35 +4268,42 @@ struct Executor::Impl {
         }
     }
 
-    // Copies the experts of text call `index` (a visit) that `wanted` selects and the cache lacks
-    // into the pool's banks, each at its own index, and points `entries` (the gate, up and down tables) at
-    // the cache or the copies; unselected experts get none. While the layer's cache slots are not
-    // all taken (a handed-over layer, ExpertCache::admit_free), such an expert goes into a free
-    // slot instead and the cache's tables point at it behind the copy, so later calls find it
-    // cached, as the staged misses leave theirs. A run of pool copies goes in one copy per
-    // projection wherever the host's are adjacent, and zeros follow the run's last down, which the
-    // matrix kernel reads past: inside a run the bytes after a down are the next expert's down, as
-    // in a host bank.
+    // Copies the experts of a layer that `wanted` selects, that `rank` owns and the cache lacks
+    // into the pool's banks at their packed slots, and points `entries` (the gate, up and down
+    // tables, `experts` entries each) at the cache or the copies; unselected or unowned experts
+    // get none. While the layer's cache slots are not all taken (a handed-over layer,
+    // ExpertCache::admit_free), such an expert goes into a free slot instead and the cache's tables
+    // point at it behind the copy, so later calls find it cached, as the staged misses leave
+    // theirs. A run of pool copies goes in one copy per projection wherever the host's are
+    // adjacent, and zeros follow the last slot's down, which the matrix kernel reads past: inside
+    // a run the bytes after a down are the next slot's down.
     template <class Wanted>
-    void stage_pool(const SlotPool& pool, const SlotPool::Buffer& buffer, std::size_t index,
-                    Wanted&& wanted, const void** entries, cudaStream_t stream) {
-        const MoePlan& m             = layers[index].moe;
-        const std::size_t layer      = expert_of(index); // the cache's
+    void stage_pool(const SlotPool& pool, const SlotPool::Buffer& buffer, const MoePlan& m,
+                    std::size_t cache_layer, Wanted&& wanted, const void** entries,
+                    cudaStream_t stream) {
         const std::size_t experts    = m.gate.pointers.size();
         const ExpertTable* tables[3] = {&m.gate, &m.up, &m.down};
         std::array<std::uint64_t, 3> bytes{};
         for (int k = 0; k < 3; ++k) {
             bytes[k] = std::uint64_t(tables[k]->rows) * tables[k]->row_bytes;
         }
-        auto* storage     = static_cast<std::byte*>(buffer.storage.p);
+        auto* storage = static_cast<std::byte*>(buffer.storage.p);
+        // A wanted expert the rank owns, and the slot it crosses into; the others stay unset.
+        std::vector<std::int32_t> slot_of(experts, -1);
+        std::size_t staged = 0;
+        for (std::size_t e = 0; e < experts; ++e) {
+            if (wanted(e) && tables[0]->pointers[e] != nullptr) {
+                slot_of[e] = static_cast<std::int32_t>(staged++);
+            }
+        }
         const auto cached = [&](std::size_t e) {
-            return cache && cache->cached(layer, 0, std::int32_t(e)) != nullptr;
+            return cache && cache->cached(cache_layer, 0, std::int32_t(e)) != nullptr;
         };
         const std::array<void*, 3> cache_tables =
-            cache ? cache->tables(layer) : std::array<void*, 3>{};
+            cache ? cache->tables(cache_layer) : std::array<void*, 3>{};
         const auto admitted = [&](std::size_t e) {
             ExpertCache::Admitted slot;
-            if (!cache || !cache->admit_free(layer, std::int32_t(e), slot)) { return false; }
+            if (!cache || !cache->admit_free(cache_layer, std::int32_t(e), slot)) { return false; }
             for (int k = 0; k < 3; ++k) {
                 CUDA_CHECK(cudaMemcpyAsync(slot.slot[k], tables[k]->pointers[e],
                                            std::size_t(bytes[k]), cudaMemcpyHostToDevice, stream));
@@ -4150,35 +4316,38 @@ struct Executor::Impl {
         };
         std::size_t run = experts; // the first expert of the pending run of pool copies
         const auto flush = [&](std::size_t end) {
-            if (run == experts) { return; }
-            for (int k = 0; k < 3; ++k) {
-                std::byte* bank = storage + pool.offset[k];
-                for (std::size_t a = run; a < end;) {
-                    std::size_t b = a + 1;
-                    while (b < end && static_cast<const std::byte*>(tables[k]->pointers[b - 1]) +
-                                              bytes[k] ==
-                                          tables[k]->pointers[b]) {
-                        ++b;
+            if (run != experts) {
+                for (int k = 0; k < 3; ++k) {
+                    std::byte* bank = storage + pool.offset[k];
+                    for (std::size_t a = run; a < end;) {
+                        std::size_t b = a + 1;
+                        while (b < end &&
+                               static_cast<const std::byte*>(tables[k]->pointers[b - 1]) + bytes[k] ==
+                                   tables[k]->pointers[b]) {
+                            ++b;
+                        }
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            bank + std::size_t(slot_of[a]) * bytes[k], tables[k]->pointers[a],
+                            std::size_t((b - a) * bytes[k]), cudaMemcpyHostToDevice, stream));
+                        a = b;
                     }
-                    CUDA_CHECK(cudaMemcpyAsync(bank + a * bytes[k], tables[k]->pointers[a],
-                                               std::size_t((b - a) * bytes[k]),
-                                               cudaMemcpyHostToDevice, stream));
-                    a = b;
-                }
-                for (std::size_t x = run; x < end; ++x) {
-                    entries[k * experts + x] = bank + x * bytes[k];
+                    for (std::size_t x = run; x < end; ++x) {
+                        entries[k * experts + x] = bank + std::size_t(slot_of[x]) * bytes[k];
+                    }
                 }
             }
-            CUDA_CHECK(cudaMemsetAsync(storage + pool.offset[2] + end * bytes[2], 0, kSlotTail,
-                                       stream));
             run = experts;
         };
         for (std::size_t e = 0; e < experts; ++e) {
-            if (!wanted(e) || cached(e)) {
+            if (!wanted(e) || tables[0]->pointers[e] == nullptr) {
+                flush(e);
+                for (int k = 0; k < 3; ++k) { entries[k * experts + e] = nullptr; }
+                continue;
+            }
+            if (cached(e)) {
                 flush(e);
                 for (int k = 0; k < 3; ++k) {
-                    entries[k * experts + e] =
-                        wanted(e) ? cache->cached(layer, k, std::int32_t(e)) : nullptr;
+                    entries[k * experts + e] = cache->cached(cache_layer, k, std::int32_t(e));
                 }
                 continue;
             }
@@ -4189,26 +4358,35 @@ struct Executor::Impl {
             if (run == experts) { run = e; }
         }
         flush(experts);
+        // Zeros after the last packed down in its bank: the matrix kernel reads past a down.
+        if (staged > 0) {
+            CUDA_CHECK(cudaMemsetAsync(storage + pool.offset[2] + staged * bytes[2], 0, kSlotTail,
+                                       stream));
+        }
     }
 
-    // The pool buffer that text call `index`'s wide calls read: with two, consecutive calls
-    // alternate.
-    [[nodiscard]] std::size_t pool_buffer(std::size_t index) const {
-        return slot_pools[layers[index].rank].buffers.size() == 2 ? index % 2 : 0;
+    // The pool buffer that text call `index`'s wide calls on `rank` read: with two, consecutive
+    // calls alternate.
+    [[nodiscard]] std::size_t pool_buffer(std::size_t rank, std::size_t index) const {
+        return slot_pools[rank].buffers.size() == 2 ? index % 2 : 0;
     }
 
     // Whether text call `index` exists on `rank` and runs its wide calls through the pool.
     [[nodiscard]] bool pooled_layer(std::size_t index, std::size_t rank) const {
-        return index < layers.size() && index < pooled_end && layers[index].rank == rank &&
-               !layers[index].moe.native;
+        if (index >= layers.size() || index >= pooled_end || rank >= slot_pools.size() ||
+            slot_pools[rank].slots == 0 || (!tensor() && layers[index].rank != rank)) {
+            return false;
+        }
+        const MoePlan& m = plan_of(rank, index).moe;
+        return !m.native && !m.device_resident;
     }
 
-    // Has the copier copy every expert of text call `index` that the cache lacks into its pool
-    // buffer (issue_prefetch), which then receives the layer.
-    void prefetch_layer(std::size_t index) {
-        auto& target  = prefetches[layers[index].rank].buffers[pool_buffer(index)];
+    // Has the copier copy every expert of text call `index` on `rank` that the cache lacks into
+    // its pool buffer (issue_prefetch), which then receives the layer.
+    void prefetch_layer(std::size_t rank, std::size_t index) {
+        auto& target  = prefetches[rank].buffers[pool_buffer(rank, index)];
         target.layer  = index;
-        target.issued = pool_copier->submit([this, index] { issue_prefetch(index); });
+        target.issued = pool_copier->submit([this, rank, index] { issue_prefetch(rank, index); });
     }
 
     // Before a call waits for a buffer's ready event: the copier has recorded it. Rethrows the
@@ -4224,18 +4402,18 @@ struct Executor::Impl {
         }
     }
 
-    // On the copier thread: once the last call that read layer `index`'s pool buffer is done with
-    // it, copies every expert of the layer that the cache lacks into the buffer on the transfer
-    // stream and points the buffer's tables at the cache or the copies. Waiting on the host keeps
-    // copies that cannot run yet out of the stream's queue.
-    void issue_prefetch(std::size_t index) {
-        const LayerPlan& plan = layers[index];
-        SlotPool& pool        = slot_pools[plan.rank];
-        PoolPrefetch& state   = prefetches[plan.rank];
-        const std::size_t b   = pool_buffer(index);
+    // On the copier thread: once the last call that read layer `index`'s pool buffer on `rank` is
+    // done with it, copies every expert of the layer that the rank owns and the cache lacks into
+    // the buffer on the transfer stream and points the buffer's tables at the cache or the copies.
+    // Waiting on the host keeps copies that cannot run yet out of the stream's queue.
+    void issue_prefetch(std::size_t rank, std::size_t index) {
+        const LayerPlan& plan = plan_of(rank, index);
+        SlotPool& pool        = slot_pools[rank];
+        PoolPrefetch& state   = prefetches[rank];
+        const std::size_t b   = pool_buffer(rank, index);
         auto& target          = state.buffers[b];
-        RankBinding bind(device, plan.rank);
-        const cudaStream_t t  = device.rank(plan.rank).transfer_stream;
+        RankBinding bind(device, rank);
+        const cudaStream_t t  = device.rank(rank).transfer_stream;
         CUDA_CHECK(ninfer::wait_for_event(target.free));
         const MoePlan& m          = plan.moe;
         const std::size_t experts = m.gate.pointers.size();
@@ -4243,7 +4421,8 @@ struct Executor::Impl {
         state.next ^= 1;
         CUDA_CHECK(ninfer::wait_for_event(state.copied[source]));
         auto* entries = static_cast<const void**>(state.entries[source]->data());
-        stage_pool(pool, pool.buffers[b], index, [](std::size_t) { return true; }, entries, t);
+        stage_pool(pool, pool.buffers[b], m, cache_index(rank, index),
+                   [&](std::size_t e) { return m.gate.pointers[e] != nullptr; }, entries, t);
         CUDA_CHECK(cudaMemcpyAsync(pool.buffers[b].tables.p, entries, 3 * experts * sizeof(void*),
                                    cudaMemcpyHostToDevice, t));
         CUDA_CHECK(cudaEventRecord(state.copied[source], t));
@@ -4290,14 +4469,24 @@ struct Executor::Impl {
             // nearly every expert, only counts toward the statistics.
             const bool decode = pending_decode;
             // Each visit's routes count toward its stored layer's experts.
-            if (pending_routes > 0) {
+            if (tensor_host_cache() && pending_routes > 0) {
+                for (std::size_t rank = 0; rank < device.size(); ++rank) {
+                    for (std::size_t i = 0; i < pending_route_layers; ++i) {
+                        const std::size_t offset = (rank * layers.size() + i) * pairs;
+                        cache->observe(cache_index(rank, i),
+                                       std::span(host + offset, used), decode);
+                    }
+                }
+            } else if (pending_routes > 0) {
                 for (std::size_t i = 0; i < pending_route_layers; ++i) {
                     cache->observe(expert_of(i), std::span(host + i * pairs, used), decode);
                 }
             }
             if (mtp_routes > 0) {
-                cache->observe(text_experts(),
-                               std::span(host + layers.size() * pairs,
+                const std::size_t offset =
+                    (tensor_host_cache() ? device.size() * layers.size() : layers.size()) * pairs;
+                cache->observe(cache_index(model.head_rank(), layers.size()),
+                               std::span(host + offset,
                                          std::size_t(config.num_experts_per_tok) * mtp_routes),
                                true);
             }
@@ -4311,19 +4500,33 @@ struct Executor::Impl {
     // Brings the pass's routes to the host for the expert cache's counts; nothing else reads them.
     // `routed`: the text calls (visits) that routed the pass's tokens, all but a K/V-only last one.
     void record_routes(std::uint32_t tokens, std::size_t routed) {
-        if (!cache || warming) { return; }
+        // Diagnostic: NINFER_SKIP_ROUTE_RECORD=1 stops the per-pass route copy, the cache's
+        // counts and its swap rounds, to measure what they cost a decode step.
+        static const bool skip = std::getenv("NINFER_SKIP_ROUTE_RECORD") != nullptr;
+        if (!cache || warming || skip) { return; }
         const std::uint64_t pairs =
             std::uint64_t(config.num_experts_per_tok) * options.prefill_chunk;
         auto* host = static_cast<std::int32_t*>(route_host->data());
-        for (std::size_t i = 0; i < routed;) {
-            std::size_t end = i;
-            while (end < routed && layers[end].rank == layers[i].rank) { ++end; }
-            RankBinding bind(device, layers[i].rank);
-            CUDA_CHECK(cudaMemcpy2DAsync(host + i * pairs, pairs * 4, route_records[i], pairs * 4,
-                                         std::size_t(config.num_experts_per_tok) * tokens * 4,
-                                         end - i, cudaMemcpyDeviceToHost,
-                                         ranks[layers[i].rank].stream));
-            i = end;
+        if (tensor_host_cache()) {
+            for (std::size_t rank = 0; rank < device.size(); ++rank) {
+                RankBinding bind(device, rank);
+                CUDA_CHECK(cudaMemcpy2DAsync(
+                    host + rank * layers.size() * pairs, pairs * 4,
+                    tensor_route_records[rank].front(), pairs * 4,
+                    std::size_t(config.num_experts_per_tok) * tokens * 4, routed,
+                    cudaMemcpyDeviceToHost, ranks[rank].stream));
+            }
+        } else {
+            for (std::size_t i = 0; i < routed;) {
+                std::size_t end = i;
+                while (end < routed && layers[end].rank == layers[i].rank) { ++end; }
+                RankBinding bind(device, layers[i].rank);
+                CUDA_CHECK(cudaMemcpy2DAsync(host + i * pairs, pairs * 4, route_records[i], pairs * 4,
+                                             std::size_t(config.num_experts_per_tok) * tokens * 4,
+                                             end - i, cudaMemcpyDeviceToHost,
+                                             ranks[layers[i].rank].stream));
+                i = end;
+            }
         }
         for (auto& rank : ranks) {
             RankBinding bind(device, rank.rank);
@@ -5862,7 +6065,7 @@ struct Executor::Impl {
         SlotPool& pool = slot_pools[rank.rank];
         if (pool.slots == 0) { return false; }
         const cudaStream_t s = rank.stream;
-        const std::size_t b        = pool_buffer(index);
+        const std::size_t b        = pool_buffer(rank.rank, index);
         const bool double_buffered = pool.buffers.size() == 2;
         // A span's last chunk may be shorter than kPrefetchTokens, but the pool still holds the
         // layer's experts that its earlier chunks prefetched: it runs from the pool too, rather
@@ -5873,12 +6076,12 @@ struct Executor::Impl {
         if ((t >= kPrefetchTokens || prefetched) && pool.slots >= plan.moe.gate.pointers.size()) {
             PoolPrefetch& state = prefetches[rank.rank];
             auto& buffer        = state.buffers[b];
-            if (buffer.layer != index) { prefetch_layer(index); }
+            if (buffer.layer != index) { prefetch_layer(rank.rank, index); }
             // With two buffers the next layer's copies need only the previous layer's calls done:
             // they run while this layer's experts do.
             if (double_buffered && pooled_layer(index + 1, rank.rank) &&
                 state.buffers[1 - b].layer != index + 1) {
-                prefetch_layer(index + 1);
+                prefetch_layer(rank.rank, index + 1);
             }
             await_prefetch(buffer);
             CUDA_CHECK(cudaStreamWaitEvent(s, buffer.ready, 0));
@@ -5897,7 +6100,7 @@ struct Executor::Impl {
             if (span_hold) { return true; }
             const std::size_t next = index + (double_buffered ? 2 : 1);
             if (pooled_layer(next, rank.rank)) {
-                prefetch_layer(next);
+                prefetch_layer(rank.rank, next);
             } else {
                 buffer.layer = ~std::size_t{0};
             }
@@ -5933,7 +6136,7 @@ struct Executor::Impl {
         if (pool.slots < experts) { return false; }
         auto* entries     = static_cast<const void**>(slot_entries->data());
         const auto wanted = [&](std::size_t e) { return routed[e] != 0; };
-        stage_pool(pool, pool.buffers[0], index, wanted, entries, s);
+        stage_pool(pool, pool.buffers[0], m, cache_index(rank.rank, index), wanted, entries, s);
         CUDA_CHECK(cudaMemcpyAsync(pool.buffers[0].tables.p, entries, 3 * experts * sizeof(void*),
                                    cudaMemcpyHostToDevice, s));
         const ops::GgufMoeWeights banks =
@@ -6323,6 +6526,28 @@ struct Executor::Impl {
                 ops::moe_experts_gguf_decode_finish(state, group_ids, nullptr, group_weights,
                                                     m.banks(), nullptr, nullptr, nullptr, nullptr,
                                                     group_y, s);
+                first += n;
+            }
+            return;
+        }
+        if (t > kVectorTokens && !m.banks().device_resident) {
+            // Host banks are read only by calls of up to kVectorTokens tokens. Tensor-parallel host
+            // experts have neither staged misses nor a slot pool (both are sized for single-rank
+            // host experts), so a wider call runs as balanced slices of that width. Each token's
+            // experts are computed as a decode step's are, so the slices change no token's result.
+            const std::int32_t groups = (t + kVectorTokens - 1) / kVectorTokens;
+            for (std::int32_t g = 0, first = 0; g < groups; ++g) {
+                const std::int32_t n = (t - first + groups - g - 1) / (groups - g);
+                auto slice_scope     = ws.scope();
+                const Tensor slice_mixed(columns(rank.mixed, h, first, 2), DType::BF16, {h, n});
+                const Tensor slice_ids(columns(ids.data, top, first, 4), DType::I32, {top, n});
+                const Tensor slice_weights(columns(weights.data, top, first, 4), DType::FP32,
+                                           {top, n});
+                const Tensor slice_shared(columns(shared.data, 1, first, 4), DType::FP32, {n});
+                Tensor slice_y(columns(rank.y, h, first, 4), DType::FP32, {h, n});
+                ops::moe_experts_gguf(slice_mixed, slice_ids, slice_weights,
+                                      with_shared != nullptr ? &slice_shared : nullptr, m.banks(),
+                                      ws, slice_y, s);
                 first += n;
             }
             return;
@@ -7305,8 +7530,9 @@ struct Executor::Impl {
         const std::int32_t n = run.count;
         const Tensor mixed(columns(rank.mixed, h, run.column, 2), DType::BF16, {h, n});
         // Rank 0's routes are the ones the route records keep.
-        Tensor ids(columns(first ? route_records[index] : static_cast<void*>(rank.route_ids), top,
-                           run.column, 4),
+        void* route_buffer = tensor_host_cache() ? tensor_route_records[rank.rank][index]
+                             : first ? route_records[index] : rank.route_ids;
+        Tensor ids(columns(route_buffer, top, run.column, 4),
                    DType::I32, {top, n});
         Tensor weights(columns(rank.route_weights, top, run.column, 4), DType::FP32, {top, n});
         Tensor shared(rank.route_shared + run.column, DType::FP32, {n});
@@ -7317,20 +7543,113 @@ struct Executor::Impl {
             const Tensor* const with_shared = plan.own_shared() ? nullptr : &shared;
             auto scope   = ws.scope();
             Tensor fixed = ws.alloc(DType::I64, {h, n});
+            // The rank runs only the pairs routed to the experts it holds. A contiguous split's
+            // range says so; a hot placement's held flags mark another rank's experts -1, which
+            // the part's kernels leave out.
+            Tensor kept;
+            const Tensor* call_ids = &ids;
+            if (m.hot && m.held) {
+                kept = ws.alloc(DType::I32, {top, n});
+                ops::gguf::moe_keep_experts(
+                    static_cast<const std::int32_t*>(ids.data), top * n,
+                    static_cast<const std::int32_t*>(m.held->p),
+                    static_cast<std::int32_t*>(kept.data), s);
+                call_ids = &kept;
+            }
+            const std::int32_t experts =
+                static_cast<std::int32_t>(m.gate.pointers.size());
+            const std::int32_t expert_begin =
+                m.hot ? 0 : static_cast<std::int32_t>(m.expert_begin);
+            const std::int32_t expert_end =
+                m.hot ? experts : static_cast<std::int32_t>(m.expert_end);
             if (m.latent) {
                 ops::moe_latent_gguf_part(mixed, ids, weights, with_shared, m.latent_banks(),
                                           static_cast<std::int32_t>(m.group_begin),
                                           static_cast<std::int32_t>(m.group_end), ws, fixed, s,
                                           &rank.side);
+            } else if (n > kVectorTokens && !m.banks().device_resident &&
+                       run_part_through_pool(plan, rank, index, mixed, *call_ids, weights,
+                                             with_shared, expert_begin, expert_end, fixed, s)) {
+                // The rank's experts ran from device memory through its slot pool.
+            } else if (n > kVectorTokens && !m.banks().device_resident) {
+                // Host banks are read only by calls of up to kVectorTokens tokens, and this rank
+                // has no slot pool: a wider run is divided into balanced slices of that width,
+                // each into its columns of the part. A token's experts are computed alone as a
+                // decode step's are, so no result changes. (Without a pool, every slice reads its
+                // uncached experts across the bus again: slow, but correct.)
+                const std::int32_t groups = (n + kVectorTokens - 1) / kVectorTokens;
+                for (std::int32_t g = 0, at = 0; g < groups; ++g) {
+                    const std::int32_t k = (n - at + groups - g - 1) / (groups - g);
+                    const Tensor slice_mixed(columns(mixed.data, h, at, 2), DType::BF16, {h, k});
+                    const Tensor slice_ids(columns(call_ids->data, top, at, 4), DType::I32,
+                                           {top, k});
+                    const Tensor slice_weights(columns(weights.data, top, at, 4), DType::FP32,
+                                               {top, k});
+                    const Tensor slice_shared(columns(shared.data, 1, at, 4), DType::FP32, {k});
+                    Tensor slice_fixed(columns(fixed.data, h, at, 8), DType::I64, {h, k});
+                    ops::moe_experts_gguf_part(
+                        slice_mixed, slice_ids, slice_weights,
+                        with_shared != nullptr ? &slice_shared : nullptr, m.banks(), expert_begin,
+                        expert_end, ws, slice_fixed, s, &rank.side);
+                    at += k;
+                }
             } else {
-                ops::moe_experts_gguf_part(mixed, ids, weights, with_shared, m.banks(),
-                                           static_cast<std::int32_t>(m.expert_begin),
-                                           static_cast<std::int32_t>(m.expert_end), ws, fixed, s,
-                                           &rank.side);
+                ops::moe_experts_gguf_part(mixed, *call_ids, weights, with_shared, m.banks(),
+                                           expert_begin, expert_end, ws, fixed, s, &rank.side);
             }
             ops::moe_experts_gguf_combine(std::span<const Tensor>(&fixed, 1), y, s);
         }
         if (plan.own_shared()) { add_shared_expert(plan, rank, mixed, shared, y); }
+    }
+
+    // A rank's share of a layer's experts over a wide prompt call, from the rank's slot pool: every
+    // expert the rank owns that the cache lacks crosses from pinned host memory into the rank's
+    // slots once, beside the layers before it, and the part's matrix products read device memory.
+    // False when the call is too narrow for a prefetch and its layer is not already in the pool,
+    // when the rank has no pool (half its free memory could not hold one), or when the layer is
+    // not a whole call: the call then runs as slices, whose width is the vector kernels' (slow
+    // over host banks, but correct). Within a prompt chunk's pieces the pool keeps the layer's
+    // experts: the first piece copies them, the later pieces -- a short last one included -- read
+    // them again.
+    bool run_part_through_pool(const LayerPlan& plan, RankState& rank, std::size_t index,
+                               const Tensor& mixed, const Tensor& ids, const Tensor& weights,
+                               const Tensor* shared, std::int32_t expert_begin,
+                               std::int32_t expert_end, Tensor& fixed, cudaStream_t s) {
+        const MoePlan& m = plan.moe;
+        if (!tensor_host_cache() || m.native || m.latent || rank.rank >= slot_pools.size() ||
+            slot_pools[rank.rank].slots == 0 || rank.rank >= prefetches.size() ||
+            slot_pools[rank.rank].buffers.empty()) {
+            return false;
+        }
+        SlotPool& pool      = slot_pools[rank.rank];
+        PoolPrefetch& state = prefetches[rank.rank];
+        const std::size_t b = pool_buffer(rank.rank, index);
+        auto& buffer        = state.buffers[b];
+        // The pool may already hold this call's layer, its experts copied for an earlier piece of
+        // the chunk; otherwise the call must be wide enough for a copy of its own.
+        const bool prefetched = buffer.layer == index;
+        if (!prefetched &&
+            (mixed.ne[1] < kPrefetchTokens || !pooled_layer(index, rank.rank))) {
+            return false;
+        }
+        if (!prefetched) { prefetch_layer(rank.rank, index); }
+        // The other buffer takes the next layer, whose copies run while this layer's pieces do
+        // (the first piece of a layer schedules them, also when the pool already held the layer).
+        if (pool.buffers.size() == 2 && pooled_layer(index + 1, rank.rank) &&
+            state.buffers[1 - b].layer != index + 1) {
+            prefetch_layer(rank.rank, index + 1);
+        }
+        await_prefetch(buffer);
+        CUDA_CHECK(cudaStreamWaitEvent(s, buffer.ready, 0));
+        {
+            const ops::GgufMoeWeights banks =
+                m.pooled(static_cast<const void* const*>(pool.buffers[b].tables.p));
+            auto scope = rank.workspace->scope();
+            ops::moe_experts_gguf_part(mixed, ids, weights, shared, banks, expert_begin,
+                                       expert_end, *rank.workspace, fixed, s, &rank.side);
+        }
+        CUDA_CHECK(cudaEventRecord(buffer.free, s));
+        return true;
     }
 
     // Whether a pass over `parts`, `t` tokens in all (a decode step, or a verification while
@@ -9353,7 +9672,9 @@ struct Executor::Impl {
         RankState& rank           = ranks[model.head_rank()];
         const std::uint64_t top   = config.num_experts_per_tok;
         const std::uint64_t pairs = top * options.prefill_chunk;
-        auto* host = static_cast<std::int32_t*>(route_host->data()) + layers.size() * pairs +
+        const std::size_t offset =
+            (tensor_host_cache() ? device.size() * layers.size() : layers.size()) * pairs;
+        auto* host = static_cast<std::int32_t*>(route_host->data()) + offset +
                      top * mtp_routes;
         CUDA_CHECK(cudaMemcpyAsync(host, route_records[layers.size()], std::size_t(top) * n * 4,
                                    cudaMemcpyDeviceToHost, rank.stream));
@@ -11194,7 +11515,24 @@ void Executor::save_expert_profile() const {
     if (impl_->hybrid) {
         write_expert_profile(path, impl_->model.info().artifact_id, impl_->hybrid->route_counts());
     } else if (impl_->cache) {
-        write_expert_profile(path, impl_->model.info().artifact_id, impl_->cache->totals());
+        auto counts = impl_->cache->totals();
+        if (impl_->tensor_host_cache()) {
+            std::vector<std::vector<std::uint64_t>> merged;
+            merged.reserve(impl_->text_experts() + std::size_t(impl_->mtp.has_value()));
+            for (std::size_t layer = 0; layer < impl_->text_experts(); ++layer) {
+                auto total = counts[layer];
+                for (std::size_t rank = 1; rank < impl_->device.size(); ++rank) {
+                    const auto& local = counts[rank * impl_->text_experts() + layer];
+                    for (std::size_t expert = 0; expert < total.size(); ++expert) {
+                        total[expert] += local[expert];
+                    }
+                }
+                merged.push_back(std::move(total));
+            }
+            if (impl_->mtp) { merged.push_back(std::move(counts.back())); }
+            counts = std::move(merged);
+        }
+        write_expert_profile(path, impl_->model.info().artifact_id, counts);
     }
 }
 void Executor::bind_cancellation(const std::atomic<bool>* cancelled) noexcept {

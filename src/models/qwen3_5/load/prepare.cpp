@@ -274,8 +274,41 @@ WeightId Bindings::piece(const std::string& name, const artifact::Shape& shape,
     return id;
 }
 
-std::vector<WeightId> Bindings::joint_piece(std::span<const JointPart> parts, std::size_t rank) {
+std::vector<WeightId> Bindings::joint_piece(std::span<const JointPart> parts, std::size_t rank,
+                                            artifact::Residency residency) {
     if (parts.empty()) { throw std::invalid_argument("a joint piece needs parameters"); }
+    if (residency != artifact::Residency::Device) {
+        if (residency != artifact::Residency::PinnedOrFiles) {
+            throw std::invalid_argument("a host joint piece requires pinned-or-file residency");
+        }
+        const auto& bindings = binder.reader().directory().bindings;
+        std::vector<WeightId> out;
+        out.reserve(parts.size());
+        for (const JointPart& part : parts) {
+            const auto found = bindings.find(part.name);
+            if (found == bindings.end()) {
+                throw artifact::ArtifactError("missing logical parameter " + part.name);
+            }
+            for (const auto& stored : found->second.parts) {
+                if (!is_gguf(binder.reader().geometry(stored.object).format)) {
+                    throw std::invalid_argument(part.name +
+                                                ": tensor-parallel host expert caching requires "
+                                                "GGUF blocks");
+                }
+            }
+            PendingWeight pending;
+            pending.reference = binder.binding(part.name, found->second, part.shape, residency);
+            pending.reference.name += "@" + std::to_string(rank);
+            add_uses(pending, part.name, part.inputs);
+            for (const auto& stored : found->second.parts) {
+                pending.source_objects.push_back(binder.object_id(stored.object));
+            }
+            pending.rank = rank;
+            out.push_back({weights.size()});
+            weights.push_back(std::move(pending));
+        }
+        return out;
+    }
     const auto& bindings = binder.reader().directory().bindings;
     const auto columns   = parts.front().shape.back();
     std::optional<artifact::ObjectHandle> object;

@@ -14,6 +14,7 @@
 #include "core/stage_plan.h"
 #include "core/startup.h"
 #include "core/tensor.h"
+#include "models/expert_parallel.h"
 #include "models/qwen3_5/auxiliary_replicas.h"
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/model.h"
@@ -259,9 +260,18 @@ struct LoadOptions {
     // layer's heads, of the sparse-attention layers' KV heads (as far as the two allow) and of the
     // routed experts, and replicas of the token embedding, the hyper-connections, the routers and
     // the PLE layer, a run of each shared expert (dense Qwen4: of each MLP's rows) and of the
-    // head's rows; rank 0 also the MTP block and the Vision tower. One stage; the experts must be
-    // device resident.
+    // head's rows; rank 0 also the MTP block and the Vision tower. One stage. Qwen4-35B-A3B's
+    // routed experts may also be host resident; disk experts are not divided.
     std::vector<double> tensor_split;
+    // Which of each text layer's routed experts every rank holds under a tensor split.
+    // Contiguous: rank r's run [expert_ends[r], expert_ends[r + 1]). Hot: each layer's experts
+    // ranked by `expert_counts`, the most routed to rank 0, then the next most routed to rank 1,
+    // and so on; each rank still holds the same count (Qwen4-35B-A3B only). The MTP block's
+    // experts stay whole on rank 0 either way.
+    ExpertPlacement expert_placement = ExpertPlacement::Contiguous;
+    // Hot placement's counts: one row per text layer, one count per expert (`--expert-profile`
+    // or a built-in profile); empty otherwise.
+    std::vector<std::vector<std::uint64_t>> expert_counts;
     // The artifact's loop adapter (its `loop` component, or an overlay's), run as these ask.
     LoopDepthOptions loop_depth;
 };
@@ -289,6 +299,10 @@ public:
     [[nodiscard]] bool tensor_parallel() const noexcept { return !options_.tensor_split.empty(); }
 
     [[nodiscard]] const TensorShare& share(std::size_t rank) const { return shares_.at(rank); }
+
+    // Hot placement's ownership: owners[layer][rank], ascending expert ids, for the text layers;
+    // empty for a contiguous split or no tensor parallelism.
+    [[nodiscard]] const ExpertOwners& expert_owners() const noexcept { return expert_owners_; }
 
     // The ranks holding sparse-attention KV heads, a prefix.
     [[nodiscard]] std::size_t attention_ranks() const noexcept;
@@ -388,6 +402,7 @@ private:
     std::optional<DFlash2Weights> dflash2_weights_;
     std::unique_ptr<dspine::Model> dspine_;
     std::vector<TensorShare> shares_; // by rank under tensor parallelism
+    ExpertOwners expert_owners_;      // hot placement's text-layer owners, by layer and rank
 };
 
 // Whether the artifact's text component is this family: Qwen3.8-Flash-Next or dense Qwen4.

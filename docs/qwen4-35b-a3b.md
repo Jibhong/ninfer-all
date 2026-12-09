@@ -351,9 +351,19 @@ Gated DeltaNet key heads, sparse-attention KV heads and routed experts), every F
 `--kv-dtype`, one to 64 concurrent requests, the context cache, and images through the Vision
 tower (`--vision`, resident on the device or, with `--vision-residency overlay`, streamed from pinned
 host memory as [Flash-Next's](qwen3-8-flash-next.md#sequences-kv-and-the-context-cache) is; `cpu` is
-refused for this family; video is not checked on this model). Disk residency and
-tensor parallelism need GGUF expert banks: the published artifacts, or the
-`qwen3_8_flash_next_q8` recipe.
+refused for this family; video is not checked on this model). Disk residency and tensor parallelism
+need GGUF expert banks: the published artifacts, or the `qwen3_8_flash_next_q8` recipe. Unlike other
+Flash-Next variants, Qwen4-35B-A3B may combine `--tensor-parallel` with GGUF `--expert-residency host`;
+`--expert-cache-mib` is shared across the devices, and uncached experts stay in pinned host memory.
+A prompt call of 256 tokens or more (a chunk, or a chunk's 1,024-token piece) copies the experts
+each device's cache lacks into that device's slot pool once, so its matrix products read device
+memory; the rest of the chunk's pieces reuse the pool, and a chunk of 9 to 255 tokens crosses the
+bus once per eight-token slice. Disk experts remain unsupported with tensor parallelism. `--expert-placement hot` gives each device
+the same count of each text layer's experts ranked by a routing profile (`--expert-profile`) instead
+of a contiguous range, so rank 0 holds the layer's most routed experts; the results do not change,
+and each device's share of the cache then covers the same share of the routed traffic. Give the
+profile: the build has no built-in routing profile for this model's bank widths
+(`--expert-profile-out` records one). The MTP block's experts stay whole on the first device.
 
 The routed experts of an [NVFP4 conversion](#from-a-modelopt-nvfp4-checkpoint) on the device, or
 divided over the devices of `--tensor-parallel`, run a decode or verification call of up to eight

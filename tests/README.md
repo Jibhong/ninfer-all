@@ -312,6 +312,13 @@ run ends with it when `NINFER_FLASH_NEXT_DEVICES` lists two or more devices): a 
 of three chunks prefills with `--tensor-parallel` over those devices and decodes 8 tokens, whose
 first is that of the same devices as pipeline stages wherever theirs leads by more than 0.1. Native
 experts refuse tensor parallelism; the test then reports the refusal.
+`NINFER_FLASH_NEXT_HOST_TENSOR_PARALLEL_ONLY=1` requires a Qwen4-35B-A3B artifact and two or more
+devices; it compares host-resident tensor split using an 8192 MiB expert cache against
+device-resident tensor split and checks that every device receives cache memory. It also records a
+routing profile, then checks that `--expert-placement hot` over that profile matches both the
+contiguous split's and the device-resident split's log probabilities.
+`NINFER_FLASH_NEXT_HOST_TENSOR_PARALLEL_REFUSAL_ONLY=1` requires a non-Qwen4-35B-A3B Flash-Next
+artifact and checks that host-expert tensor parallelism remains refused.
 `NINFER_FLASH_NEXT_CONFIDENCE_ONLY=1` runs the draft-confidence checks alone, one request at a time
 on GPU 0 with host experts; `NINFER_FLASH_NEXT_CONFIDENCE_BATCHED=1` adds three concurrent requests
 whose rows verify at their own widths (with logprobs, at the round's width), with host experts when
