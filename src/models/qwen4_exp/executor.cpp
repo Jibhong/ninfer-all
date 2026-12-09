@@ -70,6 +70,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <map>
@@ -4427,7 +4428,10 @@ struct Executor::Impl {
     // Brings the pass's routes to the host for the expert cache's counts; nothing else reads them.
     // `routed`: the text calls (visits) that routed the pass's tokens, all but a K/V-only last one.
     void record_routes(std::uint32_t tokens, std::size_t routed) {
-        if (!cache || warming) { return; }
+        // Diagnostic: NINFER_SKIP_ROUTE_RECORD=1 stops the per-pass route copy, the cache's
+        // counts and its swap rounds, to measure what they cost a decode step.
+        static const bool skip = std::getenv("NINFER_SKIP_ROUTE_RECORD") != nullptr;
+        if (!cache || warming || skip) { return; }
         const std::uint64_t pairs =
             std::uint64_t(config.num_experts_per_tok) * options.prefill_chunk;
         auto* host = static_cast<std::int32_t*>(route_host->data());
