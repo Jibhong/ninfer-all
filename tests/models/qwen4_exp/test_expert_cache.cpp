@@ -17,6 +17,7 @@
 #include "core/device.h"
 #include "core/device_buffer.h"
 #include "core/pinned_memory.h"
+#include "core/vmm.h"
 #include "models/qwen4_exp/expert_cache.h"
 
 #include <cuda_runtime.h>
@@ -289,7 +290,7 @@ void loans(DeviceContext& device) {
         return a >= reinterpret_cast<std::uintptr_t>(buffer.p) &&
                a < reinterpret_cast<std::uintptr_t>(buffer.p) + buffer.bytes;
     };
-    require(ranges[2].second - ranges[2].first == 4 * 10496 && inside(reinterpret_cast<void*>(ranges[2].first)),
+    require(ranges[1].second - ranges[1].first == 4 * 10496 && inside(reinterpret_cast<void*>(ranges[1].first)),
             "layer 0's lent block lies in the buffer");
     cache.hand_over(0);
     std::vector<unsigned char> in_use(kExperts, 0);
@@ -371,7 +372,7 @@ void three_loans(DeviceContext& device) {
     };
     const auto ranges = cache.storage(0);
     for (int b = 0; b < 3; ++b) {
-        const auto& range = ranges[std::size_t(2 + b)];
+        const auto& range = ranges[std::size_t(1 + b)];
         require(range.second - range.first == 2 * 10496 && which(reinterpret_cast<void*>(range.first)) == b,
                 "layer 0's lent block " + std::to_string(b) + " lies in its buffer");
     }
@@ -459,20 +460,22 @@ void admissions(DeviceContext& device) {
                 !holds(cached, 3),
             "admitted slots hold their experts");
 
-    // Growth after startup: both layers gain the same number of free slots in a second block,
-    // which the next admissions fill.
+    // Growth after startup: both layers gain the same number of free slots in their growable
+    // region, which the next admissions fill.
     const auto ranges_before = cache.storage(1);
-    require(ranges_before[1].first == ranges_before[1].second, "no second block before growth");
+    require(ranges_before[0].second - ranges_before[0].first == 12 * 5888,
+            "layer 1's slots are one growable block");
     const auto added = cache.grow(std::vector<std::uint64_t>{4 * 16384});
     require(added.size() == 1 && added[0] == 4 * 16384 && cache.stats().slots == 24 + 8,
             "growth gives each growing layer the same slots: " + std::to_string(cache.stats().slots));
     const auto ranges_after = cache.storage(1);
-    require(ranges_after[1].second - ranges_after[1].first == 4 * 5888, "layer 1's second block");
+    require(ranges_after[0].second - ranges_after[0].first == 16 * 5888,
+            "the grown slots join layer 1's block");
     std::fill(in_use.begin(), in_use.end(), 0);
     const auto grown = admit(43, 1, in_use);
     const auto at    = reinterpret_cast<std::uintptr_t>(grown.slot[0]);
-    require(grown.victim < 0 && at >= ranges_after[1].first && at < ranges_after[1].second,
-            "a grown layer admits into a free slot of its second block");
+    require(grown.victim < 0 && at >= ranges_after[0].first && at < ranges_after[0].second,
+            "a grown layer admits into a free slot of its region");
     require(model.cached(1, "grown").size() == 13, "the grown layer stays consistent");
 }
 
@@ -503,13 +506,46 @@ void profile(DeviceContext& device) {
                        &counts);
     require(halves.stats().slots == 4, "the first part takes layer 0's top experts");
     const auto added = halves.grow(std::vector<std::uint64_t>{2 * 102400 - 4 * 10496});
-    const auto zero_block = halves.storage(0)[1];
-    const auto one_block  = halves.storage(1)[1];
+    const auto zero_block = halves.storage(0)[0];
+    const auto one_block  = halves.storage(1)[0];
     require(added.size() == 1 && added[0] == 4 * 10496 + 20 * 5888 &&
                 halves.stats().slots == 8 + 20 &&
-                zero_block.second - zero_block.first == 4 * 10496 &&
+                zero_block.second - zero_block.first == 8 * 10496 &&
                 one_block.second - one_block.first == 20 * 5888,
             "growth continues a profile's ranking: " + std::to_string(halves.stats().slots));
+}
+
+// Growing KV asks the cache for memory: the slots leave from the top of the coldest layer, every
+// table entry ends on the expert's host bytes or a correct slot, and growth takes slots back.
+void shrinking(DeviceContext& device) {
+    if (vmm::granularity(device.rank(0).device) == 0) {
+        std::cout << "shrink skipped: no virtual memory management\n";
+        return;
+    }
+    Model model;
+    std::vector<std::vector<std::uint64_t>> counts(2, std::vector<std::uint64_t>(kExperts, 0));
+    for (int e = 0; e < 8; ++e) { counts[0][std::size_t(e)] = 100; }
+    for (int e = 0; e < 32; ++e) { counts[1][std::size_t(e)] = 50; }
+    ExpertCache cache(device, model.layers(device), std::vector<std::uint64_t>{2 * 102400},
+                      &counts);
+    cache.seed(counts);
+    const std::uint32_t slots = cache.stats().slots;
+    const auto zero_before    = cache.storage(0)[0];
+    const auto one_before     = cache.storage(1)[0];
+    (void)cache.shrink(0, 32 * 1024);
+    require(cache.stats().slots < slots, "shrink gives slots back");
+    const auto zero_after = cache.storage(0)[0];
+    const auto one_after  = cache.storage(1)[0];
+    require(zero_after.second - zero_after.first < zero_before.second - zero_before.first ||
+                one_after.second - one_after.first < one_before.second - one_before.first,
+            "the region of the coldest layer shrank");
+    model.cached(0, "shrunk 0");
+    model.cached(1, "shrunk 1");
+    const auto added = cache.grow(std::vector<std::uint64_t>{2 * 102400});
+    require(added.size() == 1 && added[0] != 0 && cache.stats().slots >= slots,
+            "growth takes slots back");
+    model.cached(0, "regrown 0");
+    model.cached(1, "regrown 1");
 }
 
 // A layer on each of two devices: a round copies only into the second rank's slots, the next only
@@ -658,6 +694,7 @@ int main() {
         admissions(device);
         free_admissions(device);
         profile(device);
+        shrinking(device);
         loans(device);
         three_loans(device);
         two_ranks(devices);

@@ -167,6 +167,10 @@ struct ExecutorMemory {
         std::uint64_t state_bytes        = 0; // the sequences' state of the rank's layers
         std::uint64_t workspace_bytes    = 0;
         std::uint64_t expert_cache_bytes = 0;
+        // The sparse-attention KV and pooled keys of the rank (their full max_context size) in
+        // state_bytes, and the bytes of them backed now beside an elastic expert cache.
+        std::uint64_t kv_bytes        = 0;
+        std::uint64_t kv_backed_bytes = 0;
     };
     // Over every device.
     std::uint64_t state_bytes        = 0;
@@ -177,6 +181,10 @@ struct ExecutorMemory {
     std::uint64_t kv_bytes      = 0;
     std::uint64_t host_kv_bytes = 0;
     bool streamed_kv            = false;
+    // Beside an automatic expert cache: the KV grows with its sequences, backed_bytes of kv_bytes
+    // at most; the rest of each rank's state_bytes - kv_bytes is fixed state.
+    std::uint64_t kv_backed_bytes = 0;
+    bool kv_grows                 = false;
     // A streamed Vision tower's window (--vision-residency overlay): the start of rank 0's
     // workspace, in workspace_bytes, which one item's blocks and encode take.
     std::uint64_t vision_window_bytes = 0;

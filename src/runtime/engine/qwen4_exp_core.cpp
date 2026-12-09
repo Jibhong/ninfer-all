@@ -562,15 +562,23 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                        pinned_block_end_note(stored) + ", read as disk experts";
     }
     const std::string mlp_place = text.dense() ? "dense MLP" : "experts in " + expert_place;
+    const auto startup_memory = instance->executor->memory();
+    std::uint64_t kv_full = 0;
+    for (const auto& rank : startup_memory.ranks) { kv_full += rank.kv_bytes; }
+    const std::uint64_t state_bytes =
+        startup_memory.kv_grows
+            ? startup_memory.state_bytes - std::min(kv_full, startup_memory.state_bytes) +
+                  startup_memory.kv_backed_bytes
+            : startup_memory.state_bytes;
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                        "%s: %zu stage(s), prompt chunks of %u tokens, %s, n-gram table %s, state "
                        "%.0f MiB, workspace %.0f MiB, expert cache %.0f MiB, CUDA Graphs %.0f MiB",
                        family.c_str(), model->stages().stages(), executor.prefill_chunk,
                        mlp_place.c_str(),
                        table_place.c_str(),
-                       double(instance->executor->memory().state_bytes) / 1048576.0,
-                       double(instance->executor->memory().workspace_bytes) / 1048576.0,
-                       double(instance->executor->memory().expert_cache_bytes) / 1048576.0,
+                       double(state_bytes) / 1048576.0,
+                       double(startup_memory.workspace_bytes) / 1048576.0,
+                       double(startup_memory.expert_cache_bytes) / 1048576.0,
                        double(instance->executor->graph_bytes()) / 1048576.0);
     if (model->vision_overlay()) {
         publish_diagnostic(
@@ -4245,9 +4253,17 @@ MemorySummary Qwen4ExpCore::memory_summary() const {
         const std::uint64_t rank_weights =
             (r < stats.device_capacity_by_rank.size() ? stats.device_capacity_by_rank[r] : 0) +
             (r == 0 ? drafter_weights : 0U);
+        // Beside a growing KV cache the sequence arena reports the bytes backed now, of the
+        // max_context-reserving capacity; the rest of the device belongs to the expert cache.
+        const std::uint64_t sequence_used =
+            memory.kv_grows
+                ? rank.state_bytes - std::min(rank.state_bytes, rank.kv_bytes) +
+                      rank.kv_backed_bytes
+                : rank.state_bytes;
         devices.push_back({.device    = impl_->device.rank(r).device,
                            .weights   = arena(rank_weights),
-                           .sequence  = arena(rank.state_bytes),
+                           .sequence  = ArenaMemorySummary{rank.state_bytes, sequence_used,
+                                                           sequence_used},
                            .workspace = arena(rank.workspace_bytes),
                            .expert_cache_bytes = rank.expert_cache_bytes});
     }

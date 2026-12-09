@@ -6,6 +6,7 @@
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/gdn_replay_records.h"
+#include "core/growable_region.h"
 #include "core/host_worker_pool.h"
 #include "core/image_blocks.h"
 #include "core/layout.h"
@@ -800,12 +801,15 @@ struct LayerPlan {
 };
 
 // One plane of a sparse-attention layer's paged KV, [leading, 64, heads, pages]: device memory,
-// or pinned host memory the device addresses directly when the layer streams.
+// pinned host memory the device addresses directly when the layer streams, or, beside an elastic
+// expert cache, a growable region backed only as far as the sequence reached (`backed` pages).
 struct KvPlane {
     DeviceBuffer device;
+    GrowableRegion region;
     std::unique_ptr<PinnedHostBuffer> host;
     void* p             = nullptr;
     std::uint64_t bytes = 0;
+    std::uint32_t backed = 0; // pages of the growable region backed now
 };
 
 // One sequence's mutable state of one layer, on that layer's device.
@@ -813,6 +817,13 @@ struct LayerState {
     Tensor ssm, conv;          // Gated DeltaNet: the sequence's slot of the pool
     std::array<KvPlane, 4> kv; // sparse attention: K, V and a quantized KV's K and V scales
     DeviceBuffer pooled, tail; // the indexer's pooled keys and incomplete block
+    // Beside an elastic expert cache the pooled keys grow with the sequence too; `pooled_backed`
+    // is the blocks of the region backed now (`pooled.bytes` still sizes them all).
+    GrowableRegion pooled_region;
+    std::uint32_t pooled_backed = 0;
+    [[nodiscard]] void* pooled_data() const noexcept {
+        return pooled_region ? pooled_region.data() : pooled.p;
+    }
     // A streamed layer (ExecutorOptions::kv_resident): `kv` lives in host memory and the device
     // keeps a pool of 4-position pages of the same planes, with its residency map.
     std::array<DeviceBuffer, 4> pool;
@@ -1338,6 +1349,10 @@ struct Executor::Impl {
     // stream_slots pages of 4 positions on the device, from which calls of at most stream_width
     // tokens read; wider calls read the rank's staging copy. Zero: every layer resident.
     std::uint32_t stream_slots = 0, stream_width = 0;
+    // Beside an automatic expert cache: the KV planes and the indexer's pooled keys are growable
+    // regions, backed as far as a sequence reaches. The expert cache gives memory back when a
+    // call needs more (back) and takes it again when a sequence resets (release).
+    bool growing = false;
     // The workspace bytes a call's indexer scores may take at once (ops::qsa_indexer_select); 0
     // scores every query of a call at once.
     std::size_t select_key_bytes = 0;
@@ -1720,6 +1735,21 @@ struct Executor::Impl {
             }
             if (short_of_memory) { select_key_bytes = std::size_t(1024) * (262144 / 4 + 1) * 4; }
         }
+        // Beside an automatic expert cache on GGUF host experts, with the sparse-attention KV kept
+        // on the device and virtual memory management available, the context-sized state is a
+        // growable region: only the pages a sequence reaches are backed, and the expert cache
+        // holds the rest of the device until they are (back()/release()).
+        growing = residency == ExpertResidency::Host && !native_host &&
+                  !options.hybrid_experts.mapped_misses && stream_slots == 0 &&
+                  options.expert_cache_bytes == ExecutorOptions::kAutoExpertCache;
+        if (growing) {
+            for (std::size_t r = 0; r < device.size(); ++r) {
+                if (vmm::granularity(device.rank(r).device) == 0) {
+                    growing = false;
+                    break;
+                }
+            }
+        }
         plan_vision();
         allocate_ranks();
         allocate_loop();
@@ -1734,6 +1764,7 @@ struct Executor::Impl {
         allocate_cache();
         require_wide_route();
         memory.streamed_kv = stream_slots != 0;
+        memory.kv_grows    = growing;
         for (const auto& rank : memory.ranks) {
             memory.state_bytes += rank.state_bytes;
             memory.workspace_bytes += rank.workspace_bytes;
@@ -3313,6 +3344,193 @@ struct Executor::Impl {
         }
     }
 
+    // ---- Growing context ----------------------------------------------------------------------
+    //
+    // Beside an automatic expert cache (`growing`), a sequence's KV planes and pooled indexer keys
+    // are GrowableRegions: a call backs the pages and blocks it reaches (back), the expert cache
+    // giving memory back on that rank, and a reset gives them back and lets the cache take the
+    // memory again (release). The full max_context stays reserved as addresses, so block tables,
+    // pointers and captured CUDA Graphs never move.
+
+    // Free device memory a growth keeps for the kernels and graphs started after it.
+    static constexpr std::uint64_t kGrowReserve = std::uint64_t(320) << 20;
+    // The least the cache gives back for one growth once it lacks the bytes.
+    static constexpr std::uint64_t kGrowShrink = std::uint64_t(64) << 20;
+
+    [[nodiscard]] std::uint64_t plane_page_bytes(const KvPlane& plane) const noexcept {
+        return pages != 0 ? plane.bytes / pages : 0;
+    }
+    [[nodiscard]] std::uint64_t pooled_block_bytes(const LayerState& state) const noexcept {
+        return pooled_slots != 0 ? state.pooled.bytes / pooled_slots : 0;
+    }
+    // The positions and indexer blocks a call that reaches `end` touches.
+    [[nodiscard]] std::uint32_t backed_positions(std::uint32_t end) const noexcept {
+        const std::uint32_t positions =
+            (end + std::uint32_t(kPagedKVPageSize) - 1) / std::uint32_t(kPagedKVPageSize);
+        return std::min(positions, pages);
+    }
+    [[nodiscard]] std::uint32_t backed_blocks(std::uint32_t end) const noexcept {
+        if (config.indexer_compress_ratio == 0) { return 0; }
+        const std::uint32_t blocks = end / config.indexer_compress_ratio + 1;
+        return std::min(blocks, pooled_slots);
+    }
+    [[nodiscard]] bool has_backing(const LayerState& state) const noexcept {
+        if (state.pooled_backed != 0) { return true; }
+        for (const KvPlane& plane : state.kv) {
+            if (plane.region && plane.backed != 0) { return true; }
+        }
+        return false;
+    }
+    // The bytes `state` still needs to reach `end`, and backing them (new granules zeroed on the
+    // rank's stream). False when the device has no room for the whole set.
+    [[nodiscard]] std::size_t missing_backing(const LayerState& state, std::uint32_t end) const {
+        const std::uint32_t positions = backed_positions(end);
+        const std::uint32_t blocks    = backed_blocks(end);
+        std::size_t bytes             = 0;
+        for (const KvPlane& plane : state.kv) {
+            if (!plane.region || positions <= plane.backed) { continue; }
+            bytes += plane.region.unmapped_bytes(0, std::size_t(positions) *
+                                                        plane_page_bytes(plane));
+        }
+        if (state.pooled_region && blocks > state.pooled_backed) {
+            bytes += state.pooled_region.unmapped_bytes(
+                0, std::size_t(blocks) * pooled_block_bytes(state));
+        }
+        return bytes;
+    }
+    [[nodiscard]] bool extend_backing(LayerState& state, std::uint32_t end, std::size_t rank) {
+        const std::uint32_t positions = backed_positions(end);
+        const std::uint32_t blocks    = backed_blocks(end);
+        RankBinding bind(device, rank);
+        for (KvPlane& plane : state.kv) {
+            if (!plane.region || positions <= plane.backed) { continue; }
+            if (!plane.region.map(0, std::size_t(positions) * plane_page_bytes(plane),
+                                  ranks[rank].stream)) {
+                return false;
+            }
+            memory.ranks[rank].kv_backed_bytes +=
+                std::uint64_t(positions - plane.backed) * plane_page_bytes(plane);
+            plane.backed = positions;
+        }
+        if (state.pooled_region && blocks > state.pooled_backed) {
+            if (!state.pooled_region.map(0, std::size_t(blocks) * pooled_block_bytes(state),
+                                         ranks[rank].stream)) {
+                return false;
+            }
+            memory.ranks[rank].kv_backed_bytes +=
+                std::uint64_t(blocks - state.pooled_backed) * pooled_block_bytes(state);
+            state.pooled_backed = blocks;
+        }
+        memory.kv_backed_bytes = 0;
+        for (const ExecutorMemory::Rank& r : memory.ranks) {
+            memory.kv_backed_bytes += r.kv_backed_bytes;
+        }
+        return true;
+    }
+    // Backs `sequence`'s positions below `end` on every rank, the expert cache giving memory back
+    // when the device keeps less than kGrowReserve beside them. Outside capture.
+    void back(SequenceState& sequence, std::uint32_t end) {
+        if (!growing) { return; }
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            each_part(sequence, i, [&](std::size_t rank, const LayerPlan&, LayerState& part) {
+                back_state(rank, part, end);
+            });
+        }
+        if (mtp) { back_state(model.head_rank(), sequence.mtp, end); }
+    }
+    // The expert cache gives `rank` up to `bytes`; its reported size follows.
+    std::uint64_t shrink_cache(std::size_t rank, std::uint64_t bytes) {
+        if (!cache) { return 0; }
+        const std::uint64_t freed = cache->shrink(rank, bytes);
+        const std::uint64_t taken = std::min(freed, memory.ranks[rank].expert_cache_bytes);
+        memory.ranks[rank].expert_cache_bytes -= taken;
+        memory.expert_cache_bytes -= std::min(taken, memory.expert_cache_bytes);
+        refresh_resident();
+        return freed;
+    }
+    void back_state(std::size_t rank, LayerState& state, std::uint32_t end) {
+        const std::size_t need = missing_backing(state, end);
+        if (need == 0) { return; }
+        const auto apply = [&] { return extend_backing(state, end, rank); };
+        RankBinding bind(device, rank);
+        std::size_t free_bytes = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
+        if (free_bytes < need + kGrowReserve) {
+            shrink_cache(rank, need + kGrowReserve - free_bytes);
+        }
+        while (!apply()) {
+            if (shrink_cache(rank, std::max<std::size_t>(need, kGrowShrink)) == 0) {
+                throw std::runtime_error(
+                    "Qwen4: no device memory left to grow the KV cache to " +
+                    std::to_string(end) + " positions");
+            }
+        }
+    }
+    // Gives `state`'s backing back to the device; the stream has finished with it.
+    void free_backing(LayerState& state, std::size_t rank) {
+        if (!has_backing(state)) { return; }
+        RankBinding bind(device, rank);
+        for (KvPlane& plane : state.kv) {
+            if (!plane.region || plane.backed == 0) { continue; }
+            const std::uint64_t bytes = std::uint64_t(plane.backed) * plane_page_bytes(plane);
+            plane.region.unmap(0, bytes);
+            memory.ranks[rank].kv_backed_bytes -= bytes;
+            plane.backed = 0;
+        }
+        if (state.pooled_region && state.pooled_backed != 0) {
+            const std::uint64_t bytes =
+                std::uint64_t(state.pooled_backed) * pooled_block_bytes(state);
+            state.pooled_region.unmap(0, bytes);
+            memory.ranks[rank].kv_backed_bytes -= bytes;
+            state.pooled_backed = 0;
+        }
+        memory.kv_backed_bytes = 0;
+        for (const ExecutorMemory::Rank& r : memory.ranks) {
+            memory.kv_backed_bytes += r.kv_backed_bytes;
+        }
+    }
+    // A reset sequence's positions go back to the device, and the expert cache takes what is
+    // free again. The rank's streams have finished with them first.
+    void release(SequenceState& sequence) {
+        if (!growing) { return; }
+        std::vector<unsigned char> touched(ranks.size(), 0);
+        const auto mark = [&](std::size_t rank, const LayerPlan&, LayerState& state) {
+            if (has_backing(state)) { touched[rank] = 1; }
+        };
+        for (std::size_t i = 0; i < layers.size(); ++i) { each_part(sequence, i, mark); }
+        if (mtp && has_backing(sequence.mtp)) { touched[model.head_rank()] = 1; }
+        bool any = false;
+        for (std::size_t r = 0; r < ranks.size(); ++r) {
+            if (!touched[r]) { continue; }
+            any = true;
+            RankBinding bind(device, r);
+            CUDA_CHECK(ninfer::wait_for_stream(ranks[r].stream));
+        }
+        if (!any) { return; }
+        const auto free_it = [&](std::size_t rank, const LayerPlan&, LayerState& state) {
+            free_backing(state, rank);
+        };
+        for (std::size_t i = 0; i < layers.size(); ++i) { each_part(sequence, i, free_it); }
+        if (mtp) { free_backing(sequence.mtp, model.head_rank()); }
+        std::vector<std::uint64_t> bytes(device.size(), 0);
+        for (std::size_t r = 0; r < ranks.size(); ++r) {
+            if (!touched[r]) { continue; }
+            RankBinding bind(device, r);
+            std::size_t free_bytes = 0, total = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
+            bytes[r] = free_bytes > kGrowReserve ? free_bytes - kGrowReserve : 0;
+        }
+        // The warm-up captures CUDA Graphs after its resets, so it keeps the memory free.
+        if (cache && !warming) {
+            const auto added = cache->grow(bytes);
+            for (std::size_t r = 0; r < added.size(); ++r) {
+                memory.ranks[r].expert_cache_bytes += added[r];
+                memory.expert_cache_bytes += added[r];
+            }
+            refresh_resident();
+        }
+    }
+
     // The planes of the sparse-attention layers' KV storage, in LayerState::kv's order (K, V,
     // K scales, V scales), each a row width and dtype; absent scale planes have width 0.
     [[nodiscard]] std::array<std::pair<std::int32_t, DType>, 4> kv_planes() const {
@@ -3373,6 +3591,12 @@ struct Executor::Impl {
                                                             stream_slots));
                 device_kv += state.pool[i].bytes;
                 memory.host_kv_bytes += plane.bytes;
+            } else if (growing) {
+                RankBinding bind(device, rank);
+                plane.region = GrowableRegion(plane.bytes,
+                                              {.device = device.rank(rank).device});
+                plane.p      = plane.region.data();
+                device_kv += plane.bytes;
             } else {
                 plane.device = DeviceBuffer(plane.bytes);
                 plane.p      = plane.device.p;
@@ -3387,10 +3611,20 @@ struct Executor::Impl {
             state.map         = ops::kv_stream_map(state.map_memory.p, blocks, slots);
             bytes += state.map_memory.bytes;
         }
-        state.pooled = DeviceBuffer(std::uint64_t(config.indexer_head_dim) * pooled_slots * 4);
-        state.tail   = DeviceBuffer(std::uint64_t(config.indexer_head_dim) *
-                                    (config.indexer_compress_ratio - 1) * 4);
+        const std::uint64_t pooled_bytes =
+            std::uint64_t(config.indexer_head_dim) * pooled_slots * 4;
+        if (growing) {
+            RankBinding bind(device, rank);
+            state.pooled_region = GrowableRegion(pooled_bytes,
+                                                 {.device = device.rank(rank).device});
+            state.pooled.bytes  = pooled_bytes; // size only: the region owns the memory
+        } else {
+            state.pooled = DeviceBuffer(pooled_bytes);
+        }
+        state.tail = DeviceBuffer(std::uint64_t(config.indexer_head_dim) *
+                                  (config.indexer_compress_ratio - 1) * 4);
         memory.ranks[rank].state_bytes += device_kv + bytes + state.pooled.bytes + state.tail.bytes;
+        memory.ranks[rank].kv_bytes += device_kv + pooled_bytes;
         memory.kv_bytes += device_kv;
     }
 
@@ -4567,19 +4801,33 @@ struct Executor::Impl {
                 for (const auto& [data, bytes] : recurrent_regions(state)) {
                     if (data != nullptr) { CUDA_CHECK(cudaMemsetAsync(data, 0, bytes, stream)); }
                 }
-                if (state.pooled.p != nullptr) {
-                    CUDA_CHECK(cudaMemsetAsync(state.pooled.p, 0, state.pooled.bytes, stream));
+                // Beside a growing cache only the backed blocks exist; a block is written before
+                // it is read as the sequence advances, so the rest need no zeroing.
+                const std::uint64_t pooled_bytes =
+                    growing ? std::uint64_t(state.pooled_backed) * pooled_block_bytes(state)
+                            : state.pooled.bytes;
+                void* const pooled = state.pooled_data();
+                if (pooled != nullptr && pooled_bytes != 0) {
+                    CUDA_CHECK(cudaMemsetAsync(pooled, 0, pooled_bytes, stream));
                 }
             });
         }
         if (mtp) {
             RankBinding bind(device, model.head_rank());
             const cudaStream_t stream = ranks[model.head_rank()].stream;
-            for (DeviceBuffer* buffer : {&sequence.mtp.pooled, &sequence.mtp.tail}) {
-                CUDA_CHECK(cudaMemsetAsync(buffer->p, 0, buffer->bytes, stream));
+            const std::uint64_t mtp_pooled_bytes =
+                growing ? std::uint64_t(sequence.mtp.pooled_backed) *
+                              pooled_block_bytes(sequence.mtp)
+                        : sequence.mtp.pooled.bytes;
+            if (void* const pooled = sequence.mtp.pooled_data();
+                pooled != nullptr && mtp_pooled_bytes != 0) {
+                CUDA_CHECK(cudaMemsetAsync(pooled, 0, mtp_pooled_bytes, stream));
             }
+            CUDA_CHECK(cudaMemsetAsync(sequence.mtp.tail.p, 0, sequence.mtp.tail.bytes, stream));
         }
         forget_streamed_kv(sequence);
+        // A growing context's backing goes back to the device, and the expert cache takes it.
+        release(sequence);
     }
 
     // A sequence's streamed layers: every block leaves their pools, and no rank's staging copy
@@ -5824,7 +6072,8 @@ struct Executor::Impl {
                                         cache, qo, s);
         }
         const auto di = static_cast<std::int32_t>(config.indexer_head_dim);
-        Tensor pooled(state.pooled.p, DType::FP32, {di, static_cast<std::int32_t>(pooled_slots)});
+        Tensor pooled(state.pooled_data(), DType::FP32,
+                      {di, static_cast<std::int32_t>(pooled_slots)});
         Tensor tail(in.tail, DType::FP32,
                     {di, static_cast<std::int32_t>(config.indexer_compress_ratio - 1)});
         const ops::QsaIndexerWeights iw{&a.index_query_norm, &a.index_key_norm,
@@ -5898,7 +6147,7 @@ struct Executor::Impl {
         const auto d         = static_cast<std::int32_t>(config.head_dim);
         const auto nq        = query_heads(a);
         Tensor qo(columns(p.qo, d * nq, part.column, 2), DType::BF16, {d, nq, n});
-        const Tensor pooled(state.pooled.p, DType::FP32,
+        const Tensor pooled(state.pooled_data(), DType::FP32,
                             {static_cast<std::int32_t>(config.indexer_head_dim),
                              static_cast<std::int32_t>(pooled_slots)});
         const ops::QsaIndexerWeights iw{&a.index_query_norm, &a.index_key_norm,
@@ -7723,6 +7972,10 @@ struct Executor::Impl {
                 throw std::invalid_argument("qwen4_exp forward: the sequence exceeds max_context");
             }
         }
+        // A growing context backs the positions this pass reaches before any kernel reads them.
+        for (const Part& part : parts) {
+            back(*part.sequence, part.sequence->position + part.offset + std::uint32_t(part.count));
+        }
         pass_slots.assign(tokens.size(), 0);
         for (const Part& part : parts) {
             std::fill_n(pass_slots.begin() + part.column, part.count,
@@ -8315,6 +8568,10 @@ struct Executor::Impl {
                   const SequenceState* hinted, std::span<const std::int32_t> next,
                   SpanCut cut = {}) {
         const std::size_t n = chunks.back().at + std::size_t(chunks.back().count);
+        // A growing context backs every chunk's positions before the span's layers read them.
+        for (const SpanChunk& chunk : chunks) {
+            back(*chunk.sequence, chunk.first + std::uint32_t(chunk.count));
+        }
         if (cut.state != nullptr) {
             if (cut.chunk == 0 || cut.chunk >= chunks.size() ||
                 chunks[cut.chunk - 1].sequence != chunks[cut.chunk].sequence) {
@@ -9218,10 +9475,14 @@ struct Executor::Impl {
             }
         }
         // The kernels that split a call's routes read the new blocks as cached.
-        if (misses) {
-            for (std::size_t i = 0; i < expert_layers().size(); ++i) {
-                misses->set_resident(i, resident_blocks(i));
-            }
+        refresh_resident();
+    }
+
+    // After the cache's slots change: the kernels that split a call's routes read its blocks.
+    void refresh_resident() {
+        if (!misses) { return; }
+        for (std::size_t i = 0; i < expert_layers().size(); ++i) {
+            misses->set_resident(i, resident_blocks(i));
         }
     }
 
@@ -10216,6 +10477,8 @@ struct Executor::Impl {
         out.step_rope      = words(f.step_rope, steps);
         if (sampled) { out.step_keys = words(static_cast<std::int32_t*>(mtp_draft_keys.p), steps); }
         const std::uint32_t position = sequence.position;
+        // The MTP block's KV of every cell this chain writes.
+        back(sequence, position + std::uint32_t(width + steps + 1));
         // A masked block rotates by position: its frontier, p + L, takes the steps' RoPE plane.
         const std::int32_t before =
             drafter ? std::int32_t(position) : rope_at(sequence, position - 1, 0);
@@ -10527,6 +10790,12 @@ struct Executor::Impl {
                 throw std::invalid_argument("qwen4_exp draft: anchor outside the vocabulary");
             }
             drafting.push_back(sequence);
+        }
+        // The MTP chain's cells (a DFlash2 proposal keeps its own ring).
+        if (mtp && !drafter) {
+            for (SequenceState* sequence : drafting) {
+                back(*sequence, sequence->position + options.draft_tokens + 1);
+            }
         }
         publish_mentions();
         if (drafter) {
@@ -11025,7 +11294,7 @@ struct Executor::Impl {
         }
         const std::uint32_t ratio = config.indexer_compress_ratio;
         const std::size_t key     = std::size_t(config.indexer_head_dim) * 4;
-        out.push_back({static_cast<std::byte*>(state.pooled.p) + key * (begin / ratio),
+        out.push_back({static_cast<std::byte*>(state.pooled_data()) + key * (begin / ratio),
                        key * (end / ratio - begin / ratio), rank});
     }
 
@@ -11191,6 +11460,8 @@ struct Executor::Impl {
         if (image.position > options.max_context) {
             throw std::invalid_argument("qwen4_exp image: the image does not fit the sequence");
         }
+        // The image writes every position's KV and pooled keys, so they are backed first.
+        back(sequence, image.position);
         copy_image(image_regions(sequence, nullptr, image.position, image_blocks(image.position)),
                    pages, page_bytes, false);
         forget_streamed_kv(sequence);

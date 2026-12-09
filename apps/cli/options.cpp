@@ -233,7 +233,9 @@ std::string usage_text(const char* argv0) {
            "                                mapped pinned host memory, read in place\n"
            "  --expert-cache-mib N|auto     persistent GPU cache (default auto); native Qwen,\n"
            "                                Gemma and Flint allow 0 (layer banks only).\n"
-           "                                Flash-Next disk requires a nonzero cache\n" +
+           "                                Flash-Next disk requires a nonzero cache;\n"
+           "                                with --kv-resident all on host experts the\n"
+           "                                cache gives memory back as the context grows\n" +
            std::string(ninfer::product::kHybridExpertHelp) +
            std::string(ninfer::product::kNgramTableHelp) +
            "  --no-cuda-graph               decode without CUDA Graphs\n"
