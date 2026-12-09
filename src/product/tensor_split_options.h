@@ -58,12 +58,13 @@ inline ExpertPlacement parse_expert_placement(std::string_view text) {
 }
 
 inline constexpr std::string_view kExpertPlacementHelp =
-    "  --expert-placement contiguous|hot  with --tensor-parallel over Gemma 4, Flint\n"
-    "                                or Inkling 2 device experts, which experts each\n"
-    "                                device holds: a run of consecutive experts\n"
-    "                                (default), or each layer's most routed on the\n"
-    "                                first device, the next on the next, by\n"
-    "                                --expert-profile or the built-in profile; each\n"
+    "  --expert-placement contiguous|hot  with --tensor-parallel over Gemma 4, Flint,\n"
+    "                                Inkling 2 or Qwen4-35B-A3B's routed experts,\n"
+    "                                which experts each device holds: a run of\n"
+    "                                consecutive experts (default), or each layer's\n"
+    "                                most routed on the first device, the next on the\n"
+    "                                next, by --expert-profile or the built-in\n"
+    "                                profile (Qwen4-35B-A3B has none: give one); each\n"
     "                                device holds as many either way\n";
 
 // "auto", "host", "peer-read" or "peer-write" (--tensor-parallel-transport).

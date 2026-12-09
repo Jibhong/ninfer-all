@@ -768,10 +768,14 @@ every layer over it (`Executor::run_tensor_segment`, `models/qwen4_exp/executor.
   with its twelve query heads (query, gate, key and value rows, the output projection's input
   columns, that head's KV pages); the indexer, with its projection, pooled keys and tail, is whole
   on each of those ranks, and they select the same blocks. The routed experts divide as whole
-  experts, a contiguous range per rank of the GGUF banks on the devices by default. Qwen4-35B-A3B
-  also permits GGUF host experts: each rank's table covers only its assigned range and its share
-  of `--expert-cache-mib` caches that range's hot experts; uncached experts remain in pinned host
-  memory. Disk experts are not supported with tensor parallelism. The shared expert divides
+  experts, a contiguous range per rank of the GGUF banks on the devices by default. With
+  `--expert-placement hot` (Qwen4-35B-A3B only) each text layer's experts are ranked by a routing
+  profile (`--expert-profile`; the build has no built-in profile of this bank geometry) and dealt
+  in rank order, so rank 0 holds the layer's most routed and every rank the same count as the
+  split gives it; the MTP block's experts stay whole on rank 0. Qwen4-35B-A3B also permits GGUF
+  host experts: each rank's table covers only the experts it holds (a range, or a hot set) and its
+  share of `--expert-cache-mib` caches that set's hot experts; uncached experts remain in pinned
+  host memory. Disk experts are not supported with tensor parallelism. The shared expert divides
   by its 640-wide middle: each rank holds a run of it, those rows of its gate and up and those
   values of every down row, in whole 128-row tiles of the expert matrix kernel where every rank
   gets one. Its runs even out each rank's expert rows per token (`shared_runs`): a rank's routed

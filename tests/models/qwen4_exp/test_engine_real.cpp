@@ -1091,6 +1091,12 @@ void host_tensor_parallel_test(const char* artifact) {
         ninfer::Engine engine(device);
         reference = engine.generate(engine.prepare_tokens(long_prompt), r);
     }
+    // The contiguous run records the routing profile that hot placement ranks the experts by; the
+    // profile describes this artifact's bank widths, one row a text layer and one the MTP block.
+    const auto profile =
+        std::filesystem::temp_directory_path() / "qwen4-host-tensor-hot-profile.json";
+    host.hybrid_experts.record_profile = profile;
+    ninfer::GenerationResult contiguous;
     {
         ninfer::Engine engine(host);
         const auto memory = engine.memory_summary();
@@ -1100,10 +1106,26 @@ void host_tensor_parallel_test(const char* artifact) {
                       return rank.expert_cache_bytes > 0;
                   }),
               "Qwen4-35B-A3B host tensor split allocates cache on every device");
-        const auto result = engine.generate(engine.prepare_tokens(long_prompt), r);
-        check(same_logprobs(reference, result),
+        contiguous = engine.generate(engine.prepare_tokens(long_prompt), r);
+        check(same_logprobs(reference, contiguous),
               "Qwen4-35B-A3B host-cache tensor split matches device-resident tensor split");
     }
+    check(std::filesystem::is_regular_file(profile),
+          "Qwen4-35B-A3B host tensor split records its routing profile");
+    if (!std::filesystem::is_regular_file(profile)) { return; }
+    auto hot                 = host;
+    hot.expert_placement     = ninfer::ExpertPlacement::Hot;
+    hot.hybrid_experts.record_profile.clear();
+    hot.hybrid_experts.routing_profile = profile;
+    {
+        ninfer::Engine engine(hot);
+        const auto result = engine.generate(engine.prepare_tokens(long_prompt), r);
+        check(same_logprobs(reference, result),
+              "Qwen4-35B-A3B hot expert placement matches device-resident tensor split");
+        check(same_logprobs(contiguous, result),
+              "Qwen4-35B-A3B hot expert placement matches contiguous tensor split");
+    }
+    std::filesystem::remove(profile);
     std::cout << "HOST_TENSOR_PARALLEL cache_budget_mib=8192 devices=" << host.devices.size()
               << '\n';
 }

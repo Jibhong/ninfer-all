@@ -64,6 +64,7 @@
 #include "ninfer/ops/speculative_round.h"
 #include "ninfer/ops/weight_input.h"
 #include "ops/common/device_tier.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
 
 #include <algorithm>
@@ -635,11 +636,14 @@ struct MoePlan {
     // Device banks or disk experts' device slots, with zeros after the down banks; host experts
     // are read across the bus.
     bool device_resident = false;
-    // Tensor parallelism: the routed experts [expert_begin, expert_end) the rank holds, the only
-    // entries of its tables that are set; the shared expert's tables hold the rank's run of it. A
-    // latent MoE's rank holds the layer's groups [group_begin, group_end) and the experts they
-    // label (LatentWeights).
-    bool share = false;
+    // Tensor parallelism: the routed experts [expert_begin, expert_end) a contiguous split gives
+    // the rank, the only entries of its tables that are set. A hot placement's set is scattered:
+    // `hot` then asks the part's keep kernel to read `held`, 1 for each expert this rank holds and
+    // 0 for another rank's, on the rank's device. The shared expert's tables hold the rank's run
+    // of it; a latent MoE's rank holds the layer's groups [group_begin, group_end) and the
+    // experts they label (LatentWeights).
+    bool hot = false;
+    std::shared_ptr<DeviceBuffer> held;
     std::uint32_t expert_begin = 0, expert_end = 0;
     std::uint32_t group_begin = 0, group_end = 0;
     bool iq1m_matrix = true; // ExecutorOptions::iq1m_matrix
@@ -2522,9 +2526,9 @@ struct Executor::Impl {
                                             {3, static_cast<std::int32_t>(experts)}, DType::FP32);
         }
         if (banks != nullptr) {
-            plan.moe.share           = true;
-            plan.moe.expert_begin    = share.expert_begin;
-            plan.moe.expert_end      = share.expert_end;
+            plan.moe.expert_begin = share.expert_begin;
+            plan.moe.expert_end   = share.expert_end;
+            plan.moe.hot = model.options().expert_placement == ExpertPlacement::Hot;
             const bool pinned_experts = model.options().experts == ExpertResidency::Host;
             plan.moe.gate = make_rank_table(model, banks->gate, rank, pinned_experts);
             plan.moe.up   = make_rank_table(model, banks->up, rank, pinned_experts);
@@ -2534,6 +2538,17 @@ struct Executor::Impl {
             plan.moe.shared_gate_table = make_table(model, std::span(&lw.moe.shared_gate, 1));
             plan.moe.shared_up_table   = make_table(model, std::span(&lw.moe.shared_up, 1));
             plan.moe.shared_down_table = make_table(model, std::span(&lw.moe.shared_down, 1));
+            if (plan.moe.hot && !lw.moe.latent && !plan.moe.gate.pointers.empty()) {
+                // The rank's hot set, which the part's keep kernel reads.
+                const auto& owned = plan.moe.gate.pointers;
+                std::vector<std::int32_t> flags(owned.size(), 0);
+                for (std::size_t e = 0; e < owned.size(); ++e) {
+                    flags[e] = owned[e] != nullptr ? 1 : 0;
+                }
+                plan.moe.held = std::make_shared<DeviceBuffer>(flags.size() * sizeof(std::int32_t));
+                plan.moe.held->copy_from_host(flags.data(),
+                                              flags.size() * sizeof(std::int32_t));
+            }
             if (lw.moe.latent) {
                 plan.moe.group_begin = lw.moe.latent->group_begin;
                 plan.moe.group_end   = lw.moe.latent->group_end;
@@ -2685,11 +2700,17 @@ struct Executor::Impl {
                               ops::moe_route_workspace_bytes(t, experts)});
         }
         if (tensor() && !config.dense()) {
-            // A rank's experts' fixed-point part, held beside the part's own workspace.
-            bytes = std::max(
-                bytes, ops::moe_experts_gguf_part_workspace_bytes(hidden, experts, t,
-                                                                  config.expert_output_scales) +
-                           round_up(std::uint64_t(config.hidden_size) * t * 8));
+            // A rank's experts' fixed-point part, held beside the part's own workspace; a hot
+            // placement also holds the call's ids with the other ranks' experts marked -1.
+            std::uint64_t extra = round_up(std::uint64_t(config.hidden_size) * t * 8);
+            if (model.options().expert_placement == ExpertPlacement::Hot) {
+                extra += round_up(std::uint64_t(config.num_experts_per_tok) * t * 4);
+            }
+            const std::uint64_t part =
+                ops::moe_experts_gguf_part_workspace_bytes(hidden, experts, t,
+                                                           config.expert_output_scales) +
+                extra;
+            bytes = std::max<std::uint64_t>(bytes, part);
         }
         if (chunks > 1) { bytes = std::max(bytes, group_workspace(group_tokens(chunks))); }
         if (lent && rank == 0) { bytes = std::max(bytes, vision_window); }
@@ -4016,7 +4037,10 @@ struct Executor::Impl {
                     const MoePlan& plan = plan_of(rank, visit).moe;
                     auto counts = profile->at(layer);
                     for (std::size_t e = 0; e < counts.size(); ++e) {
-                        if (e < plan.expert_begin || e >= plan.expert_end) { counts[e] = 0; }
+                        if (e >= plan.gate.pointers.size() ||
+                            plan.gate.pointers[e] == nullptr) {
+                            counts[e] = 0;
+                        }
                     }
                     ranked.push_back(std::move(counts));
                 }
@@ -7471,6 +7495,25 @@ struct Executor::Impl {
             const Tensor* const with_shared = plan.own_shared() ? nullptr : &shared;
             auto scope   = ws.scope();
             Tensor fixed = ws.alloc(DType::I64, {h, n});
+            // The rank runs only the pairs routed to the experts it holds. A contiguous split's
+            // range says so; a hot placement's held flags mark another rank's experts -1, which
+            // the part's kernels leave out.
+            Tensor kept;
+            const Tensor* call_ids = &ids;
+            if (m.hot && m.held) {
+                kept = ws.alloc(DType::I32, {top, n});
+                ops::gguf::moe_keep_experts(
+                    static_cast<const std::int32_t*>(ids.data), top * n,
+                    static_cast<const std::int32_t*>(m.held->p),
+                    static_cast<std::int32_t*>(kept.data), s);
+                call_ids = &kept;
+            }
+            const std::int32_t experts =
+                static_cast<std::int32_t>(m.gate.pointers.size());
+            const std::int32_t expert_begin =
+                m.hot ? 0 : static_cast<std::int32_t>(m.expert_begin);
+            const std::int32_t expert_end =
+                m.hot ? experts : static_cast<std::int32_t>(m.expert_end);
             if (m.latent) {
                 ops::moe_latent_gguf_part(mixed, ids, weights, with_shared, m.latent_banks(),
                                           static_cast<std::int32_t>(m.group_begin),
@@ -7485,23 +7528,21 @@ struct Executor::Impl {
                 for (std::int32_t g = 0, at = 0; g < groups; ++g) {
                     const std::int32_t k = (n - at + groups - g - 1) / (groups - g);
                     const Tensor slice_mixed(columns(mixed.data, h, at, 2), DType::BF16, {h, k});
-                    const Tensor slice_ids(columns(ids.data, top, at, 4), DType::I32, {top, k});
+                    const Tensor slice_ids(columns(call_ids->data, top, at, 4), DType::I32,
+                                           {top, k});
                     const Tensor slice_weights(columns(weights.data, top, at, 4), DType::FP32,
                                                {top, k});
                     const Tensor slice_shared(columns(shared.data, 1, at, 4), DType::FP32, {k});
                     Tensor slice_fixed(columns(fixed.data, h, at, 8), DType::I64, {h, k});
                     ops::moe_experts_gguf_part(
                         slice_mixed, slice_ids, slice_weights,
-                        with_shared != nullptr ? &slice_shared : nullptr, m.banks(),
-                        static_cast<std::int32_t>(m.expert_begin),
-                        static_cast<std::int32_t>(m.expert_end), ws, slice_fixed, s, &rank.side);
+                        with_shared != nullptr ? &slice_shared : nullptr, m.banks(), expert_begin,
+                        expert_end, ws, slice_fixed, s, &rank.side);
                     at += k;
                 }
             } else {
-                ops::moe_experts_gguf_part(mixed, ids, weights, with_shared, m.banks(),
-                                           static_cast<std::int32_t>(m.expert_begin),
-                                           static_cast<std::int32_t>(m.expert_end), ws, fixed, s,
-                                           &rank.side);
+                ops::moe_experts_gguf_part(mixed, *call_ids, weights, with_shared, m.banks(),
+                                           expert_begin, expert_end, ws, fixed, s, &rank.side);
             }
             ops::moe_experts_gguf_combine(std::span<const Tensor>(&fixed, 1), y, s);
         }

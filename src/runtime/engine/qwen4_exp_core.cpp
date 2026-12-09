@@ -10,6 +10,8 @@
 #include "core/pinned_memory.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
+#include "models/expert_parallel.h"
+#include "models/expert_profile.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/vision_control.h"
 #include "models/qwen4_exp/ngram_component.h"
@@ -185,6 +187,14 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     const auto text = models::qwen4_exp::parse_text_config(reader.directory(), options.loop_depth);
     // Qwen3.8-Flash-Next, Qwen4-35B-A3B or dense Qwen4, in messages.
     const std::string family = models::qwen4_exp::family_name(text);
+    // Hot placement ranks each text layer's experts by a routing profile; it is defined over this
+    // model's GGUF expert banks under a tensor split, whose MTP block stays whole on rank 0.
+    const bool hot_placement = options.expert_placement == ExpertPlacement::Hot;
+    if (hot_placement &&
+        (family != "Qwen4-35B-A3B" || !options.tensor_parallel || text.latent_moe)) {
+        throw std::invalid_argument("--expert-placement hot applies to Qwen4-35B-A3B's routed "
+                                    "experts under --tensor-parallel");
+    }
     if (options.prefill_stall_budget_ms != 0) {
         throw std::invalid_argument(family + " sizes its own prefill steps; "
                                     "--prefill-stall-budget-ms applies to Qwen3.5-family models");
@@ -369,6 +379,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     load.stage_layers = options.stage_layers;
     load.experts      = options.expert_residency;
     load.expert_host_bytes = options.hybrid_experts.host_bytes;
+    load.expert_placement  = options.expert_placement;
     load.host_embedding    = options.embedding_residency == EmbeddingResidency::Host;
     load.vision            = options.enable_vision;
     load.vision_overlay    = options.enable_vision &&
@@ -387,6 +398,14 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         if (load.tensor_split.empty()) {
             load.tensor_split = models::qwen4_exp::default_tensor_split(
                 reader, load, rank_free_bytes(device), rank_copy_bandwidth(device));
+        }
+        if (hot_placement) {
+            // The profile's text-layer rows; a profile recorded with the MTP block carries one row
+            // more, as the cache's copy of it does.
+            const std::vector<std::size_t> widths(text.num_hidden_layers, text.num_experts);
+            load.expert_counts = models::placement_profile(
+                options.hybrid_experts.routing_profile, reader.artifact_id(),
+                "qwen3.8-flash-next", widths);
         }
     }
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
@@ -587,14 +606,19 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                                  : std::to_string(begin) + "-" + std::to_string(end - 1));
         };
         const auto& head_rows = model->weights().head_rows;
+        // A hot placement's experts are not a run per rank: name each rank's count and its share
+        // of the profile's routes.
         for (std::size_t rank = 0; rank < device.size(); ++rank) {
             const auto share = model->share(rank);
             range(keys, rank, share.key_head_begin, share.key_head_end);
             range(kv, rank, share.kv_head_begin, share.kv_head_end);
-            range(experts, rank, share.expert_begin, share.expert_end);
+            if (!hot_placement) { range(experts, rank, share.expert_begin, share.expert_end); }
             range(shared, rank, share.shared_begin, share.shared_end);
             range(rows, rank, share.ffn_begin, share.ffn_end);
             range(head, rank, head_rows.at(rank), head_rows.at(rank + 1));
+        }
+        if (hot_placement) {
+            experts = models::describe_expert_owners(model->expert_owners(), load.expert_counts);
         }
         if (text.dense()) {
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
@@ -610,7 +634,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                 family.c_str(), keys.c_str(), kv.c_str(),
                 model->config().latent_moe
                     ? "latent groups cut in each layer nearest the routed experts' shares"
-                    : "routed experts",
+                    : hot_placement ? "hot-placed routed experts"
+                                    : "routed experts",
                 experts.c_str(), shared.c_str(), head.c_str());
         }
     }
