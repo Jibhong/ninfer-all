@@ -775,7 +775,14 @@ every layer over it (`Executor::run_tensor_segment`, `models/qwen4_exp/executor.
   split gives it; the MTP block's experts stay whole on rank 0. Qwen4-35B-A3B also permits GGUF
   host experts: each rank's table covers only the experts it holds (a range, or a hot set) and its
   share of `--expert-cache-mib` caches that set's hot experts; uncached experts remain in pinned
-  host memory. Disk experts are not supported with tensor parallelism. The shared expert divides
+  host memory until a wide call needs them. A call of 256 tokens or more (a prompt chunk, or a
+  prompt chunk's piece) runs from a per-rank slot pool: the copier copies every expert the rank
+  owns that the cache lacks into the pool once, beside the layers before it, and the matrix kernel
+  reads them there, as single-device host experts do; a prompt chunk's later pieces read the same
+  pool. Calls of up to eight tokens keep the vector kernels over the cache's tables and the pinned
+  bytes; calls of 9 to 255 tokens run as slices of up to eight columns, so a short chunk's experts
+  cross the bus more than once. Disk experts are not supported with tensor parallelism. The shared
+  expert divides
   by its 640-wide middle: each rank holds a run of it, those rows of its gate and up and those
   values of every down row, in whole 128-row tiles of the expert matrix kernel where every rank
   gets one. Its runs even out each rank's expert rows per token (`shared_runs`): a rank's routed

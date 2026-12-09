@@ -355,7 +355,10 @@ refused for this family; video is not checked on this model). Disk residency and
 need GGUF expert banks: the published artifacts, or the `qwen3_8_flash_next_q8` recipe. Unlike other
 Flash-Next variants, Qwen4-35B-A3B may combine `--tensor-parallel` with GGUF `--expert-residency host`;
 `--expert-cache-mib` is shared across the devices, and uncached experts stay in pinned host memory.
-Disk experts remain unsupported with tensor parallelism. `--expert-placement hot` gives each device
+A prompt call of 256 tokens or more (a chunk, or a chunk's 1,024-token piece) copies the experts
+each device's cache lacks into that device's slot pool once, so its matrix products read device
+memory; the rest of the chunk's pieces reuse the pool, and a chunk of 9 to 255 tokens crosses the
+bus once per eight-token slice. Disk experts remain unsupported with tensor parallelism. `--expert-placement hot` gives each device
 the same count of each text layer's experts ranked by a routing profile (`--expert-profile`) instead
 of a contiguous range, so rank 0 holds the layer's most routed experts; the results do not change,
 and each device's share of the cache then covers the same share of the routed traffic. Give the
