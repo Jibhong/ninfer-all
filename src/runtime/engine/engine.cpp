@@ -741,9 +741,13 @@ public:
             finalize_phase.complete();
             return;
         }
-        if (options.expert_placement != ExpertPlacement::Contiguous) {
+        // The families below place experts hot only where their own constructors allow it:
+        // Qwen4-35B-A3B's routed experts under --tensor-parallel (construct_qwen4_exp).
+        if (options.expert_placement != ExpertPlacement::Contiguous &&
+            !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
             throw std::invalid_argument("--expert-placement applies to the device experts of "
-                                        "Gemma 4, Flint, Hy4-Flash and Inkling 2");
+                                        "Gemma 4, Flint, Hy4-Flash and Inkling 2, and to "
+                                        "Qwen4-35B-A3B's routed experts");
         }
         if (runtime::is_deepseek_v41_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "DeepSeek-V4.1-Flash", kMaximumConcurrency);
