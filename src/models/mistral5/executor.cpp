@@ -2658,7 +2658,7 @@ struct Core : Products {
                 middle_exchange->receive(r, middle_bytes(n), slot, peer.stream));
             peer.row_input = input;
             const ops::StqExpertInput received{
-                static_cast<const std::int8_t*>(input),
+                reinterpret_cast<const std::int8_t*>(input),
                 reinterpret_cast<const float*>(input + aligned(std::size_t(pairs) * width))};
             row_down_products(l, r, peer.delivery->tables(l.bank), peer.ids(), received,
                               static_cast<B*>(middle_exchange->part(r)), peer.grouping(), n,
