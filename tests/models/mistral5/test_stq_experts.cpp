@@ -7,6 +7,7 @@
 #include "cuda_availability.h"
 #include "models/mistral5/cpu_experts.h"
 #include "models/mistral5/kernels.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/stq_oracle.h"
 
 #include <algorithm>
@@ -97,6 +98,40 @@ void product(const Bank& bank, int expert, const ts::Basis& basis, const std::ve
     }
 }
 
+void scatter_case() {
+    constexpr int pairs = 3, full_rows = 64, first = 16, band_rows = 32;
+    std::vector<B> compact(std::size_t(pairs) * band_rows), initial(std::size_t(pairs) * full_rows,
+                                                                  B(-9.0F)), expected = initial;
+    for (int p = 0; p < pairs; ++p) {
+        for (int r = 0; r < band_rows; ++r) {
+            compact[std::size_t(p) * band_rows + r] = B(float(100 * p + r));
+        }
+    }
+    const std::vector<int> ids{0, -1, 2};
+    DeviceBuffer rows(std::size_t(pairs) * band_rows * sizeof(B)),
+                 output(std::size_t(pairs) * full_rows * sizeof(B)), id_buffer(pairs * sizeof(int));
+    rows.copy_from_host(compact.data(), rows.bytes);
+    output.copy_from_host(initial.data(), output.bytes);
+    id_buffer.copy_from_host(ids.data(), id_buffer.bytes);
+    const auto scatter = [&](int at, int count) {
+        k::scatter_stq_rows(static_cast<const B*>(rows.p), static_cast<B*>(output.p),
+                            static_cast<const int*>(id_buffer.p), pairs, full_rows, at, count, nullptr);
+        for (int p = 0; p < pairs; ++p) {
+            if (ids[p] < 0) { continue; }
+            for (int r = 0; r < count; ++r) {
+                expected[std::size_t(p) * full_rows + at + r] =
+                    compact[std::size_t(p) * band_rows + r];
+            }
+        }
+    };
+    scatter(first, band_rows);
+    scatter(48, 16);
+    std::vector<B> actual(std::size_t(pairs) * full_rows);
+    output.copy_to_host(actual.data(), output.bytes);
+    expect(std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(B)) == 0,
+           "STQ row scatter preserves full-row strides and leaves -1 pairs untouched");
+}
+
 template <class G>
 void run(const std::vector<int>& rates, int n, std::uint32_t seed) {
     constexpr int latent = G::latent, width = G::width;
@@ -166,6 +201,112 @@ void run(const std::vector<int>& rates, int n, std::uint32_t seed) {
     std::string name = std::string(G::name) + " at";
     for (int rate : rates) { name += " " + std::to_string(rate); }
     name += "/16 bits, " + std::to_string(n) + " tokens: ";
+
+    if (n == 24 || n == 300) {
+        // The whole call above is the independent reference for both assembled planes.
+        std::vector<B> whole_middle(std::size_t(pairs) * width);
+        middles.copy_to_host(whole_middle.data(), middles.bytes);
+        const auto row_case = [&](bool split) {
+            // The same two-band products as the row-split executor, without its device exchange.
+            DeviceBuffer row_ids(routes.bytes), cached_routes(routes.bytes),
+                missing_routes(routes.bytes);
+            row_ids.copy_from_host(ids.data(), row_ids.bytes);
+            std::vector<int> cached = ids, missing = ids;
+            if (split) {
+                for (std::size_t p = 0; p < ids.size(); ++p) { (p % 2 ? cached : missing)[p] = -1; }
+                cached_routes.copy_from_host(cached.data(), cached_routes.bytes);
+                missing_routes.copy_from_host(missing.data(), missing_routes.bytes);
+            }
+            const auto round256 = [](std::size_t bytes) { return (bytes + 255) / 256 * 256; };
+            const std::size_t routing_bytes =
+                round256(ops::gguf::moe_routing_bytes(kExperts, pairs));
+            DeviceBuffer row_workspace(
+                routing_bytes +
+                std::max(ops::stq_expert_input_bytes(n, latent, whole.bank.up_basis),
+                         ops::stq_expert_input_bytes(pairs, width, whole.bank.down_basis)));
+            DeviceBuffer up_part(std::size_t(pairs) * (width / 2) * sizeof(B)),
+                down_part(std::size_t(pairs) * (latent / 2) * sizeof(B));
+            const auto band = [&](int up_first, int up_rows, int down_first, int down_rows) {
+                std::vector<const void*> addresses(4 * kExperts, nullptr);
+                std::vector<QType> up_formats, down_formats;
+                for (int e = 0; e < kExperts; ++e) {
+                    const auto up_format = up.format(e), down_format = down.format(e);
+                    const auto up_bytes         = stq_row_bytes(up_format, latent);
+                    const auto down_bytes       = stq_row_bytes(down_format, width);
+                    addresses[e]                = up.norms(e) + up_first * 2;
+                    addresses[kExperts + e]     = down.norms(e) + down_first * 2;
+                    addresses[2 * kExperts + e] = up.tiles(e) + up_first * up_bytes;
+                    addresses[3 * kExperts + e] = down.tiles(e) + down_first * down_bytes;
+                    up_formats.push_back(up_format);
+                    down_formats.push_back(down_format);
+                }
+                return Held{test::to_device(addresses),
+                            {ops::StqExpertWidths(up_formats), ops::StqExpertWidths(down_formats),
+                             up_tables.input, down_tables.input},
+                            kExperts};
+            };
+            const auto sort = [&](const int* which) {
+                return ops::gguf::moe_sort_routes(which, pairs, kExperts, row_workspace.p, nullptr);
+            };
+            // The asynchronous products read each band's pointer and width tables until the final
+            // host copy, so keep every temporary bank alive for the whole row case.
+            std::vector<Held> band_storage;
+            band_storage.reserve(4);
+            const int up_middle = width / 2, down_middle = latent / 2;
+            for (const auto [first, count] :
+                 {std::pair{0, up_middle}, std::pair{up_middle, width - up_middle}}) {
+                auto& experts     = band_storage.emplace_back(band(first, count, 0, latent));
+                auto* input_space = static_cast<std::byte*>(row_workspace.p) + routing_bytes;
+                const auto rotated =
+                    ops::stq_expert_input(static_cast<const B*>(inputs.p), n, latent,
+                                          experts.bank.up_basis, input_space, nullptr);
+                const auto* table = static_cast<const void* const*>(experts.table.p);
+                const ops::StqExpertBank up{table + 2 * kExperts, table, &experts.bank.up};
+                const auto run_up = [&](const int* which) {
+                    const auto routing = sort(which);
+                    ops::stq_expert_rows(up, count, latent, experts.bank.up_basis, routing,
+                                         std::min(pairs, kExperts), pairs, rotated, kRoutes,
+                                         up_part.p, ops::StqRowsOut::ClampedRelu2, nullptr);
+                };
+                if (split) {
+                    run_up(static_cast<const int*>(cached_routes.p));
+                    run_up(static_cast<const int*>(missing_routes.p));
+                } else {
+                    run_up(static_cast<const int*>(row_ids.p));
+                }
+                k::scatter_stq_rows(static_cast<const B*>(up_part.p), static_cast<B*>(middles.p),
+                                    static_cast<const int*>(row_ids.p), pairs, width, first, count,
+                                    nullptr);
+            }
+            auto* middle_space = static_cast<std::byte*>(row_workspace.p) + routing_bytes;
+            const auto middle =
+                ops::stq_expert_input(static_cast<const B*>(middles.p), pairs, width,
+                                      whole.bank.down_basis, middle_space, nullptr);
+            for (const auto [first, count] :
+                 {std::pair{0, down_middle}, std::pair{down_middle, latent - down_middle}}) {
+                auto& experts      = band_storage.emplace_back(band(0, width, first, count));
+                const auto routing = sort(static_cast<const int*>(row_ids.p));
+                const auto* table  = static_cast<const void* const*>(experts.table.p);
+                const ops::StqExpertBank down{table + 3 * kExperts, table + kExperts,
+                                              &experts.bank.down};
+                ops::stq_expert_rows(down, count, width, experts.bank.down_basis, routing,
+                                     std::min(pairs, kExperts), pairs, middle, 1, down_part.p,
+                                     ops::StqRowsOut::Bf16, nullptr);
+                k::scatter_stq_rows(static_cast<const B*>(down_part.p), static_cast<B*>(outputs.p),
+                                    static_cast<const int*>(row_ids.p), pairs, latent, first, count,
+                                    nullptr);
+            }
+            std::vector<B> row_middle(whole_middle.size()), row_products(rows.size());
+            middles.copy_to_host(row_middle.data(), middles.bytes);
+            outputs.copy_to_host(row_products.data(), outputs.bytes);
+            expect(std::memcmp(row_middle.data(), whole_middle.data(),
+                               whole_middle.size() * sizeof(B)) == 0 &&
+                       std::memcmp(row_products.data(), rows.data(), rows.size() * sizeof(B)) == 0,
+                   name + "row-split bands differ from the whole-expert products");
+        });
+        row_case(false);
+        row_case(true);
+    }
 
     // Some pairs, the last among them.
     std::vector<int> checked(std::size_t(std::min(pairs, 6)));
@@ -278,6 +419,7 @@ int main() {
     const auto err = cudaGetDeviceCount(&devices);
     if (ninfer::test::cuda_unavailable(err) || (err == cudaSuccess && !devices)) { return 77; }
     try {
+        scatter_case();
         const std::vector<int> one{40}, several{32, 44, 64};
         for (int n : {1, 3, 24}) {
             run<Nano>(one, n, std::uint32_t(n));

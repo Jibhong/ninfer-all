@@ -1,7 +1,9 @@
 #pragma once
 
 #include "artifact/reader.h"
+#include "models/expert_profile.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -59,6 +61,17 @@ using ExpertOwners = std::vector<std::vector<std::vector<std::uint32_t>>>;
                                          std::span<const std::uint64_t> ends,
                                          std::span<const std::vector<std::uint64_t>> counts,
                                          std::span<const std::vector<std::uint64_t>> bytes = {});
+
+// The profile counts of rank `rank`'s experts in each layer, in that rank's delivery order. A hot
+// placement's owners need not be consecutive, so this cannot slice the profile by range ends.
+[[nodiscard]] ExpertRouteCounts expert_profile_slice(const ExpertRouteCounts& profile,
+                                                      const ExpertOwners& owners,
+                                                      std::size_t rank);
+
+// Add one rank's local delivery totals to a zero-initialized global profile. `local` and `owners`
+// use the same per-layer delivery order; each global expert occurs on exactly one rank.
+void merge_expert_totals(ExpertRouteCounts& out, const ExpertRouteCounts& local,
+                         const ExpertOwners& owners, std::size_t rank);
 
 // The stored bytes of each of a layer's `experts` experts in the parameters `names`, each of which
 // holds every expert's rows in order, in objects of one format or of several.

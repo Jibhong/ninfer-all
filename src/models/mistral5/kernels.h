@@ -167,6 +167,10 @@ std::size_t stq_workspace_bytes(const RpbhInput& up, const RpbhInput& down, int 
 template <class G>
 void gather_rows(const B* rows, B* products, const int* ids, int first, int last, int n,
                  int routes, cudaStream_t stream);
+// Scatter a compact STQ band [pairs][band_rows] into [pairs][full_rows] at `first`. A pair whose
+// id is -1 is left alone. Band rows and offsets are whole 16-row tiles, so the copies are uint4.
+void scatter_stq_rows(const B* rows, B* output, const int* ids, int pairs, int full_rows,
+                      int first, int band_rows, cudaStream_t stream);
 // ids[i] = map[ids[i]] for the `count` IDs: a hot placement's numbering of a call's routes.
 void map_ids(int* ids, const int* map, int count, cudaStream_t stream);
 // The CPU's product rows of the pairs that neither `cached` nor `missing` names, where *cpu says

@@ -165,6 +165,50 @@ ExpertOwners place_experts(std::uint32_t experts, std::size_t layers,
     return owners;
 }
 
+ExpertRouteCounts expert_profile_slice(const ExpertRouteCounts& profile,
+                                       const ExpertOwners& owners, std::size_t rank) {
+    if (profile.size() != owners.size()) {
+        throw std::invalid_argument("expert profile slice: the profile and owners name different layers");
+    }
+    ExpertRouteCounts out(profile.size());
+    for (std::size_t layer = 0; layer < profile.size(); ++layer) {
+        if (rank >= owners[layer].size()) {
+            throw std::invalid_argument("expert profile slice: the rank has no experts");
+        }
+        const auto& held = owners[layer][rank];
+        out[layer].reserve(held.size());
+        for (const std::uint32_t expert : held) {
+            if (expert >= profile[layer].size()) {
+                throw std::invalid_argument("expert profile slice: an owner is outside its profile");
+            }
+            out[layer].push_back(profile[layer][expert]);
+        }
+    }
+    return out;
+}
+
+void merge_expert_totals(ExpertRouteCounts& out, const ExpertRouteCounts& local,
+                         const ExpertOwners& owners, std::size_t rank) {
+    if (out.size() != owners.size() || local.size() != owners.size()) {
+        throw std::invalid_argument("expert route totals: the profile and owners name different layers");
+    }
+    for (std::size_t layer = 0; layer < owners.size(); ++layer) {
+        if (rank >= owners[layer].size()) {
+            throw std::invalid_argument("expert route totals: the rank has no experts");
+        }
+        const auto& held = owners[layer][rank];
+        if (local[layer].size() != held.size()) {
+            throw std::invalid_argument("expert route totals: a local row has the wrong expert count");
+        }
+        for (std::size_t e = 0; e < held.size(); ++e) {
+            if (held[e] >= out[layer].size()) {
+                throw std::invalid_argument("expert route totals: an owner is outside the global profile");
+            }
+            out[layer][held[e]] += local[layer][e];
+        }
+    }
+}
+
 std::string describe_expert_owners(const ExpertOwners& owners,
                                    std::span<const std::vector<std::uint64_t>> counts) {
     if (owners.empty()) { return {}; }

@@ -306,18 +306,21 @@ struct Core : Products {
     std::unique_ptr<CpuExperts> cpu_experts; // outlives `delivery`, whose service calls it
     std::unique_ptr<ExpertDelivery> delivery;
     bool replay_needs_driver = false;
-    // Expert parallelism: device r serves experts [ranges[r].first, ranges[r].second) of every MoE
-    // layer, from a delivery and cache of its own or, with the experts on the devices, from its
-    // piece of the banks (Model::pieces). Rank 0 routes a call, sends its latent inputs and routes
+    // Expert parallelism: device r serves the experts in its placement range of every MoE layer,
+    // from a delivery and cache of its own or, with the experts on the devices, from its piece of
+    // the banks (Model::pieces). Rank 0 routes a call, sends its latent inputs and routes
     // to the others (route()), which reply with the product rows of their pairs, and takes those
     // rows beside its own before combine(): every pair's row is the one a single device computes.
-    // A hot placement (Model::owners) first numbers the routes in its order (`place`).
+    // A hot placement (owners) first numbers the routes in its order (`place`); contiguous delivery
+    // uses ranges directly.
     struct Peer {
         cudaStream_t stream = nullptr;
         // Its CPU share of a narrow call's misses (outlives `delivery`, whose service calls it).
         std::unique_ptr<CpuExperts> cpu;
         std::unique_ptr<ExpertDelivery> delivery;
         DeviceBuffer local, intermediate, workspace; // its pairs' IDs, up products, grouping
+        ExpertDelivery::Call call; // its row-split delivery call
+        void* row_input = nullptr; // its current exchange input (latent rows, then middle codes)
         // Beside an elastic expert cache the three hold kept_tokens' pairs, enough for decoding and
         // verification; a wider prompt call borrows them for its chunk from this device's own
         // cache (lend_peers(), give_back_peers()), `lent` while it runs.
@@ -335,9 +338,16 @@ struct Core : Products {
         [[nodiscard]] void* grouping() const { return lent ? lent_workspace : workspace.p; }
     };
     std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
+    // The effective owners and placement-order ends. Device experts come from the loaded model;
+    // host or disk hot placement is planned here without changing the loaded model's bindings.
+    ExpertOwners owners;
+    std::vector<std::uint64_t> ends;
     std::vector<Peer> peers; // by rank; rank 0's is unused
-    std::unique_ptr<ExpertParallelExchange> exchange;
+    std::unique_ptr<ExpertParallelExchange> exchange, middle_exchange;
     DeviceBuffer pack, local; // rank 0's input of a call and its pairs' IDs
+    DeviceBuffer row_part;    // rank 0's compact output-row band in row-split mode
+    std::vector<ExpertRowBand> row_up, row_down; // output-row bands by rank
+    std::size_t row_slot = 0; // the first row-split exchange's current slot
 
     // The matrices that another device holds (Matrix::rank): a call's input goes there, the product
     // comes back, and the device computes it on the stream of its experts (on_holder()).
@@ -624,6 +634,8 @@ struct Core : Products {
                   vmm::granularity(context.rank(rank).device) != 0),
           sequences(options.sequences) {
         RankBinding bind(context, rank);
+        owners = model.owners;
+        ends   = model.ends;
         if (pipeline && options.lora) {
             lora_edits =
                 std::make_shared<const Lora>(pipeline_view(*options.lora, global_model, rank));
@@ -780,8 +792,12 @@ struct Core : Products {
         // whole chunk, even when the single-rank growing path would borrow the expert cache.
         kept_tokens = growing && !pipeline ? std::min<std::uint32_t>(std::uint32_t(n), kKeptTokens)
                                            : std::uint32_t(n);
+        // Row bands and their per-rank bases must be validated before row_workspace_bytes() reads
+        // them. The whole-expert split stays here, after the workspace has been sized.
+        if (options.expert_parallel && options.expert_row_split) { plan_ranges(); }
         reserve(scratch, scratch_bytes(kept_tokens));
-        reserve(routing, grouping_bytes(int(n), routes));
+        reserve(routing, options.expert_row_split ? row_workspace_bytes(int(n), rank)
+                                                  : grouping_bytes(int(n), routes));
         list_residents();
         if (model.vision) {
             const std::size_t cells = options.image_cells;
@@ -878,7 +894,7 @@ struct Core : Products {
         }
         if (options.expert_parallel) {
             make_holders();
-            plan_ranges();
+            if (!options.expert_row_split) { plan_ranges(); }
         }
         if (!model.banks.empty()) { list_stq_banks(); }
         // Two cards exchange a prompt a chunk at a time (run_overlapped()), so their spans borrow
@@ -897,8 +913,20 @@ struct Core : Products {
         if (!ranges.empty()) {
             reserve(pack, input_bytes(int(n)));
             reserve(local, n * routes * sizeof(int));
+            if (options.expert_row_split) { reserve(row_part, row_part_bytes(int(n))); }
+            const std::size_t exchange_input = input_bytes(int(n));
+            const std::size_t exchange_part  = options.expert_row_split
+                                                   ? row_part_bytes(int(n), false)
+                                                   : std::size_t(n) * routes * latent * sizeof(B);
             exchange = std::make_unique<ExpertParallelExchange>(
-                device, input_bytes(int(n)), n * routes * latent * sizeof(B), false, graph_waits);
+                device, exchange_input, exchange_part, false, graph_waits);
+            if (options.expert_row_split) {
+                // The second phase has its own input and receive buffers. Reusing one exchange's
+                // receive buffer for the down replies could overwrite the first phase's parts while
+                // their scatter kernels are still queued on rank 0.
+                middle_exchange = std::make_unique<ExpertParallelExchange>(
+                    device, middle_bytes(int(n)), row_part_bytes(int(n), true), false, graph_waits);
+            }
             peers.resize(device.size());
             for (std::size_t r = 1; r < peers.size(); ++r) {
                 RankBinding bind(device, r);
@@ -910,9 +938,13 @@ struct Core : Products {
                 // Beside an elastic cache, kept_tokens' pairs; a wider chunk borrows its own.
                 peer.elastic           = peer_elastic(r);
                 const std::size_t kept = peer.elastic ? std::size_t(kept_tokens) : n;
-                peer.local        = DeviceBuffer(kept * routes * sizeof(int));
-                peer.intermediate = DeviceBuffer(kept * routes * width * sizeof(B));
-                peer.workspace         = DeviceBuffer(grouping_bytes(int(kept), routes));
+                peer.local = DeviceBuffer(kept * routes * sizeof(int));
+                if (!options.expert_row_split) {
+                    peer.intermediate = DeviceBuffer(kept * routes * width * sizeof(B));
+                }
+                peer.workspace = DeviceBuffer(options.expert_row_split
+                                                  ? row_workspace_bytes(int(kept), r)
+                                                  : grouping_bytes(int(kept), routes));
             }
             plan_place();
         }
@@ -963,8 +995,7 @@ struct Core : Products {
             }
         }
         if (!model.banks.empty()) {
-            const std::uint32_t held = ranges.empty() ? experts : ranges[0].second;
-            std::vector<ExpertDeliveryLayer> sources = delivery_sources(0, held);
+            std::vector<ExpertDeliveryLayer> sources = delivery_sources(0);
             ExpertDeliveryOptions transport;
             transport.pair_capacity = options.prefill_chunk * routes;
             transport.top_k         = routes;
@@ -1046,7 +1077,7 @@ struct Core : Products {
                 RankContext rank   = device.rank(r);
                 rank.stream        = peers[r].stream;
                 peers[r].delivery  = std::make_unique<ExpertDelivery>(
-                    rank, m.files, delivery_sources(ranges[r].first, ranges[r].second), peer);
+                    rank, m.files, delivery_sources(r), peer);
             }
         }
         if (pipeline && rank == 0) {
@@ -1087,24 +1118,34 @@ struct Core : Products {
             if (!holders.empty()) { holders[r] = {}; }
             (void)cudaStreamDestroy(peer.stream);
         }
+        middle_exchange.reset();
         exchange.reset();
     }
 
     Core(const Core&)            = delete;
     Core& operator=(const Core&) = delete;
 
-    // The banks' experts [first, last) of every layer: one device's delivery sources.
-    std::vector<ExpertDeliveryLayer> delivery_sources(std::uint32_t first,
-                                                      std::uint32_t last) const {
+    // The experts of rank r's delivery, in each bank's placement order. A contiguous placement
+    // uses its range; a hot placement uses the owner IDs, which also define its table order.
+    std::vector<ExpertDeliveryLayer> delivery_sources(std::size_t r) const {
         std::vector<ExpertDeliveryLayer> sources;
-        for (const auto& bank : model.banks) {
-            if (first > last || last > bank.delivery.experts.size()) {
-                throw std::invalid_argument("Mistral 5 expert delivery range is outside its bank");
+        sources.reserve(model.banks.size());
+        if (options.expert_row_split) {
+            for (const auto& bank : model.banks) {
+                sources.push_back(slice_stq_expert_delivery(bank, row_up.at(r), row_down.at(r),
+                                                            latent, width));
             }
+            return sources;
+        }
+        for (std::size_t b = 0; b < model.banks.size(); ++b) {
+            const auto& bank = model.banks[b];
             ExpertDeliveryLayer layer;
             layer.aliases = bank.delivery.aliases;
-            layer.experts.assign(bank.delivery.experts.begin() + first,
-                                 bank.delivery.experts.begin() + last);
+            const auto held = served_experts(b, r);
+            layer.experts.reserve(held.size());
+            for (const std::uint32_t expert : held) {
+                layer.experts.push_back(bank.delivery.experts.at(expert));
+            }
             sources.push_back(std::move(layer));
         }
         return sources;
@@ -1309,9 +1350,9 @@ struct Core : Products {
 
     // The bytes of the largest expert of a bank in a device slot. The banks of a GGUF differ in
     // their formats, so in their experts' sizes, and STQ experts of a bank in their widths.
-    static std::uint64_t expert_slot(const ExpertBanks& bank) {
+    static std::uint64_t expert_slot(const ExpertDeliveryLayer& layer) {
         std::uint64_t most = 0;
-        for (const auto& expert : bank.delivery.experts) {
+        for (const auto& expert : layer.experts) {
             std::uint64_t slot = 0;
             for (const auto& blob : expert) {
                 slot += (blob.bytes + blob.zero_tail + 255) / 256 * 256;
@@ -1321,15 +1362,33 @@ struct Core : Products {
         return most;
     }
 
+    static std::uint64_t expert_slot(const ExpertBanks& bank) {
+        return expert_slot(bank.delivery);
+    }
+
     // An expert's bytes in the delivery's transfer banks, each of which holds any layer's experts.
     std::uint64_t transfer_slot() const {
         std::uint64_t most = 0;
+        if (options.expert_row_split) {
+            for (std::size_t r = 0; r < device.size(); ++r) {
+                for (const auto& layer : delivery_sources(r)) {
+                    most = std::max(most, expert_slot(layer));
+                }
+            }
+            return most;
+        }
         for (const ExpertBanks& bank : model.banks) { most = std::max(most, expert_slot(bank)); }
         return most;
     }
 
-    // One expert of every bank.
+    // One expert of every bank. In row mode this rank's delivery contains its own partial band of
+    // every expert, so the span planner must use those sliced bytes rather than whole experts.
     std::uint64_t expert_slots() const {
+        if (options.expert_row_split) {
+            std::uint64_t sum = 0;
+            for (const auto& layer : delivery_sources(rank)) { sum += expert_slot(layer); }
+            return sum;
+        }
         std::uint64_t sum = 0;
         for (const ExpertBanks& bank : model.banks) { sum += expert_slot(bank); }
         return sum;
@@ -1340,13 +1399,107 @@ struct Core : Products {
         return std::size_t(n) * (latent * sizeof(B) + routes * sizeof(int));
     }
 
+    // The complete quantized middle sent in the second row-split exchange phase. Its codes and
+    // scales retain stq_expert_input()'s aligned layout, including the padding between them.
+    std::size_t middle_bytes(int n) const {
+        const std::size_t pairs = std::size_t(n) * routes;
+        return aligned(pairs * width) + aligned(pairs * sizeof(float));
+    }
+
+    // Routing plus the rotated input a rank needs. Rank 0 also quantizes the complete middle, so
+    // it needs both input workspaces. A peer only quantizes the latent input for its up band: its
+    // down phase reads the codes and scales received in middle_exchange's input buffer.
+    std::size_t row_workspace_bytes(int n, std::size_t r) const {
+        const int pairs = n * routes;
+        std::size_t most = 0;
+        for (const auto& bank : model.stq) {
+            if (bank.up_basis.size() <= r || bank.down_basis.size() <= r) {
+                throw std::logic_error("Mistral 5 row-split STQ basis is missing a device rank");
+            }
+            most = std::max(most, ops::stq_expert_input_bytes(n, latent, bank.up_basis[r]));
+            if (r == 0) {
+                most = std::max(most,
+                                ops::stq_expert_input_bytes(pairs, width, bank.down_basis[r]));
+            }
+        }
+        return aligned(ops::gguf::moe_routing_bytes(experts, pairs)) + most;
+    }
+
+    // The largest compact band a rank replies with in one row-split phase. The two exchanges size
+    // their part buffers independently; the root's reusable buffer holds the larger of the two.
+    std::size_t row_part_bytes(int n, bool down) const {
+        const auto& bands = down ? row_down : row_up;
+        std::uint64_t rows = 0;
+        for (const auto& band : bands) { rows = std::max(rows, band.rows); }
+        if (rows == 0) { throw std::logic_error("Mistral 5 row-split bands are not planned"); }
+        return std::size_t(n) * routes * rows * sizeof(B);
+    }
+    std::size_t row_part_bytes(int n) const {
+        return std::max(row_part_bytes(n, false), row_part_bytes(n, true));
+    }
+
     // Each device's experts: in proportion to --tensor-split, or so that every device's misses
     // take the same time, its cache holding what its room beside its own buffers allows and its
     // bus copying the rest (delivery_shares).
     void plan_ranges() {
-        if (!model.pieces.empty()) {
-            for (std::size_t r = 0; r + 1 < model.ends.size(); ++r) {
-                ranges.emplace_back(std::uint32_t(model.ends[r]), std::uint32_t(model.ends[r + 1]));
+        if (options.expert_row_split) {
+            if (!owners.empty() || options.expert_hot) {
+                throw std::invalid_argument(
+                    "Mistral 5 row-split experts cannot use hot or device expert placement");
+            }
+            if (options.fast_prefill) {
+                throw std::invalid_argument(
+                    "Mistral 5 row-split experts do not implement --fast-prefill's expert route");
+            }
+            if (model.banks.empty() || device.size() < 2 ||
+                model.expert_residency() == ExpertResidency::Device) {
+                throw std::invalid_argument(
+                    "Mistral 5 row-split experts need host or disk STQ experts on two or more devices");
+            }
+            if (options.expert_dma_share.value_or(0.0F) != 1.0F) {
+                throw std::invalid_argument(
+                    "Mistral 5 row-split experts require --expert-dma-share 1");
+            }
+            if (model.banks.size() != std::size_t(model.routed) ||
+                model.stq.size() != std::size_t(model.routed)) {
+                throw std::invalid_argument("Mistral 5 row-split experts require STQ banks");
+            }
+            for (std::size_t b = 0; b < model.banks.size(); ++b) {
+                const auto& bank = model.banks[b];
+                if (bank.gate_up_formats.size() != std::size_t(experts) ||
+                    bank.down_formats.size() != std::size_t(experts) ||
+                    model.stq[b].up_basis.size() != device.size() ||
+                    model.stq[b].down_basis.size() != device.size() ||
+                    !std::ranges::all_of(bank.gate_up_formats, is_stq) ||
+                    !std::ranges::all_of(bank.down_formats, is_stq)) {
+                    throw std::invalid_argument(
+                        "Mistral 5 row-split experts require an STQ format and basis for every expert");
+                }
+            }
+            std::vector<double> weights = options.expert_split;
+            if (weights.empty()) { weights.assign(device.size(), 1.0); }
+            if (weights.size() != device.size()) {
+                throw std::invalid_argument("--tensor-split needs a weight for every device");
+            }
+            const auto up   = split_shares(width, unit_positions(width, 16), weights);
+            const auto down = split_shares(latent, unit_positions(latent, 16), weights);
+            row_up.clear();
+            row_down.clear();
+            ranges.clear();
+            for (std::size_t r = 0; r < device.size(); ++r) {
+                row_up.push_back({up[r], up[r + 1] - up[r]});
+                row_down.push_back({down[r], down[r + 1] - down[r]});
+                // Every rank serves every expert, but only its own row bands.
+                ranges.emplace_back(0, std::uint32_t(experts));
+            }
+            return;
+        }
+        if (!owners.empty()) {
+            if (ends.size() != owners.front().size() + 1) {
+                throw std::logic_error("Mistral 5 device expert placement has inconsistent ends");
+            }
+            for (std::size_t r = 0; r + 1 < ends.size(); ++r) {
+                ranges.emplace_back(std::uint32_t(ends[r]), std::uint32_t(ends[r + 1]));
             }
             return;
         }
@@ -1381,26 +1534,44 @@ struct Core : Products {
         if (weights.size() != device.size()) {
             throw std::invalid_argument("--tensor-split needs a weight for every device");
         }
-        const auto ends = split_experts(experts, weights);
-        for (std::size_t r = 0; r + 1 < ends.size(); ++r) {
-            ranges.emplace_back(std::uint32_t(ends[r]), std::uint32_t(ends[r + 1]));
+        const auto split = split_experts(experts, weights);
+        for (std::size_t r = 0; r + 1 < split.size(); ++r) {
+            ranges.emplace_back(std::uint32_t(split[r]), std::uint32_t(split[r + 1]));
         }
         if (ranges[0].second == 0) {
             throw std::invalid_argument(
                 "Mistral 5: the first device of --tensor-split needs a share of the experts");
         }
+        if (!options.expert_hot) { return; }
+        // The MTP block has no placement profile in the device-expert path; keep its plain ranges
+        // here too. The other banks use the profile supplied by the runtime.
+        const std::size_t text_layers = model.banks.size() - (model.mtp ? 1 : 0);
+        if (options.placement_profile.size() != text_layers) {
+            throw std::invalid_argument(
+                "Mistral 5 hot expert placement needs one routing profile row per text MoE bank");
+        }
+        owners = place_experts(experts, text_layers, split, options.placement_profile);
+        if (model.mtp) { owners.push_back(place_experts(experts, 1, split, {}).front()); }
+        ends = split;
     }
 
     // A placement whose ranks hold other than consecutive experts: every expert's position in the
     // order of each rank's experts in turn, which route() numbers the routes by.
     void plan_place() {
-        std::vector<int> order(model.owners.size() * experts);
+        if (owners.empty()) { return; }
+        if (ends.size() != owners.front().size() + 1) {
+            throw std::logic_error("Mistral 5 expert placement has inconsistent ends");
+        }
+        std::vector<int> order(owners.size() * experts);
         bool plain = true;
-        for (std::size_t bank = 0; bank < model.owners.size(); ++bank) {
-            for (std::size_t r = 0; r < model.owners[bank].size(); ++r) {
-                const auto& held = model.owners[bank][r];
+        for (std::size_t bank = 0; bank < owners.size(); ++bank) {
+            if (owners[bank].size() + 1 != ends.size()) {
+                throw std::logic_error("Mistral 5 expert placement has different rank counts");
+            }
+            for (std::size_t r = 0; r < owners[bank].size(); ++r) {
+                const auto& held = owners[bank][r];
                 for (std::size_t j = 0; j < held.size(); ++j) {
-                    const auto at = model.ends[r] + j;
+                    const auto at = ends[r] + j;
                     order[bank * experts + held[j]] = int(at);
                     plain &= held[j] == at;
                 }
@@ -1501,8 +1672,12 @@ struct Core : Products {
 
     // A peer's pair buffers for a call of `n` tokens: the pairs' IDs, up products and grouping.
     static std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
-    std::size_t peer_bytes(int n) const {
+    std::size_t peer_bytes(int n, std::size_t r) const {
         const std::size_t pairs = std::size_t(n) * routes;
+        if (options.expert_row_split) {
+            // Row mode exchanges compact bands and keeps no full up-product plane on a peer.
+            return aligned(pairs * sizeof(int)) + row_workspace_bytes(n, r);
+        }
         return aligned(pairs * sizeof(int)) + aligned(pairs * width * sizeof(B)) +
                grouping_bytes(n, routes);
     }
@@ -1515,9 +1690,10 @@ struct Core : Products {
     bool lend_peers(std::uint32_t n) {
         const int chunk = int(std::min(n, options.prefill_chunk));
         if (!growing || chunk <= int(kept_tokens)) { return true; }
-        const std::size_t bytes = peer_bytes(chunk), reserve = launch_reserve();
+        const std::size_t reserve = launch_reserve();
         for (std::size_t r = 1; r < peers.size(); ++r) {
             Peer& peer = peers[r];
+            const std::size_t bytes = peer_bytes(chunk, r);
             if (!peer.elastic || !peer.delivery || peer.lent) { continue; }
             RankBinding bind(device, r);
             CUDA_CHECK(ninfer::wait_for_stream(peer.stream));
@@ -1531,10 +1707,14 @@ struct Core : Products {
             }
             const std::size_t pairs = std::size_t(chunk) * routes;
             auto* at                = static_cast<std::byte*>(peer.lent.data());
-            peer.lent_local         = reinterpret_cast<int*>(at);
+            peer.lent_local = reinterpret_cast<int*>(at);
             at += aligned(pairs * sizeof(int));
-            peer.lent_intermediate = reinterpret_cast<B*>(at);
-            at += aligned(pairs * width * sizeof(B));
+            if (options.expert_row_split) {
+                peer.lent_intermediate = nullptr;
+            } else {
+                peer.lent_intermediate = reinterpret_cast<B*>(at);
+                at += aligned(pairs * width * sizeof(B));
+            }
             peer.lent_workspace = at;
         }
         return true;
@@ -2135,9 +2315,26 @@ struct Core : Products {
         return formats;
     }
 
-    // The experts [first, last) of every bank that device rank r's delivery serves.
+    // The placement-order range of device rank r's delivery.
     std::pair<std::uint32_t, std::uint32_t> served(std::size_t r) const {
         return ranges.empty() ? std::pair{0U, std::uint32_t(experts)} : ranges[r];
+    }
+
+    // The global expert IDs of rank r's delivery in each bank, in its table order.
+    std::vector<std::uint32_t> served_experts(std::size_t bank, std::size_t r) const {
+        if (!owners.empty()) {
+            if (bank >= owners.size() || r >= owners[bank].size()) {
+                throw std::invalid_argument("Mistral 5 expert delivery rank is outside its owners");
+            }
+            return owners[bank][r];
+        }
+        const auto [first, last] = served(r);
+        if (last < first || last > experts) {
+            throw std::invalid_argument("Mistral 5 expert delivery range is outside its bank");
+        }
+        std::vector<std::uint32_t> held(last - first);
+        std::iota(held.begin(), held.end(), first);
+        return held;
     }
 
     // What the CPU needs of the STQ experts of rank r's delivery, by bank.
@@ -2153,10 +2350,10 @@ struct Core : Products {
             }
             return found->second;
         };
-        const auto [first, last] = served(r);
         for (std::size_t b = 0; b < out.size(); ++b) {
             if (model.stq[b].up_basis.empty()) { continue; }
-            const RpbhInput &up = model.stq[b].up_basis[r], &down = model.stq[b].down_basis[r];
+            const RpbhInput &up = model.stq[b].up_basis.at(r),
+                            &down = model.stq[b].down_basis.at(r);
             const auto &w1 = model.banks[b].gate_up_formats, &w2 = model.banks[b].down_formats;
             if (!ops::stq_cpu_supported(w1.front(), latent, up) ||
                 !ops::stq_cpu_supported(w2.front(), width, down)) {
@@ -2164,9 +2361,9 @@ struct Core : Products {
             }
             out[b].up_basis   = host(up, latent);
             out[b].down_basis = host(down, width);
-            for (std::uint32_t e = first; e < last; ++e) {
-                out[b].up.push_back({w1[e], ops::stq_expert_factor(w1[e], latent, up)});
-                out[b].down.push_back({w2[e], ops::stq_expert_factor(w2[e], width, down)});
+            for (const std::uint32_t e : served_experts(b, r)) {
+                out[b].up.push_back({w1.at(e), ops::stq_expert_factor(w1[e], latent, up)});
+                out[b].down.push_back({w2.at(e), ops::stq_expert_factor(w2[e], width, down)});
             }
         }
         return out;
@@ -2187,7 +2384,8 @@ struct Core : Products {
     }
 
     [[nodiscard]] int held_experts(std::size_t r) const {
-        return model.owners.empty() ? experts : int(model.ends[r + 1] - model.ends[r]);
+        if (options.expert_row_split) { return experts; }
+        return owners.empty() ? experts : int(ends.at(r + 1) - ends.at(r));
     }
 
     // The widths of the STQ experts that each rank's delivery serves, in the order of its tables.
@@ -2196,16 +2394,21 @@ struct Core : Products {
         stq_banks.resize(std::max<std::size_t>(ranges.size(), 1));
         for (std::size_t r = 0; r < stq_banks.size(); ++r) {
             RankBinding bind(device, rank + r);
-            const auto [first, last] = served(r);
             stq_banks[r].resize(model.stq.size());
             for (std::size_t b = 0; b < model.stq.size(); ++b) {
                 if (model.stq[b].up_basis.empty()) { continue; }
+                const auto held = served_experts(b, r);
                 const auto of = [&](const std::vector<QType>& formats) {
-                    return ops::StqExpertWidths(std::span(formats).subspan(first, last - first));
+                    std::vector<QType> selected;
+                    selected.reserve(held.size());
+                    for (const std::uint32_t expert : held) {
+                        selected.push_back(formats.at(expert));
+                    }
+                    return ops::StqExpertWidths(selected);
                 };
                 stq_banks[r][b] = {of(model.banks[b].gate_up_formats),
-                                   of(model.banks[b].down_formats), model.stq[b].up_basis[r],
-                                   model.stq[b].down_basis[r]};
+                                   of(model.banks[b].down_formats),
+                                   model.stq[b].up_basis.at(r), model.stq[b].down_basis.at(r)};
             }
         }
     }
@@ -2214,7 +2417,7 @@ struct Core : Products {
     // lists, then w2's. The STQ kernels' lists are the norms of w1 and of w2, then their tiles.
     void list_residents() {
         if ((!model.gguf_experts && model.stq.empty()) || !model.banks.empty()) { return; }
-        const std::size_t ranks = model.owners.empty() ? 1 : model.owners.front().size();
+        const std::size_t ranks = owners.empty() ? 1 : owners.front().size();
         resident_tables.resize(ranks);
         stq_banks.resize(ranks);
         for (auto& banks : stq_banks) { banks.resize(model.stq.size()); }
@@ -2245,7 +2448,7 @@ struct Core : Products {
                 };
                 const void* w1 = l.w1;
                 const void* w2 = l.w2;
-                if (!model.owners.empty()) {
+                if (!owners.empty()) {
                     const auto& piece = model.pieces[r][std::size_t(l.bank)];
                     w1 = piece.w1, w2 = piece.w2;
                 }
@@ -2312,6 +2515,169 @@ struct Core : Products {
         return false;
     }
 
+    // Rank 0 and every peer begin one delivery of the same global expert IDs. Each peer copies the
+    // routes into its own ID buffer, which both row-product phases read; the second phase receives
+    // the complete middle in a separate exchange buffer.
+    void row_route(const Layer& l, const B* down, const int* ids, int n) {
+        const std::size_t pairs = std::size_t(n) * routes;
+        const std::size_t rows  = std::size_t(n) * latent * sizeof(B);
+        auto* in                = static_cast<std::byte*>(pack.p);
+        CUDA_CHECK(cudaMemcpyAsync(in, down, rows, cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(in + rows, ids, pairs * sizeof(int), cudaMemcpyDeviceToDevice,
+                                   stream));
+        row_slot = exchange->send(pack.p, input_bytes(n), stream);
+        call     = delivery->begin(l.bank, ids, std::uint32_t(pairs), stream);
+        for (std::size_t r = 1; r < peers.size(); ++r) {
+            RankBinding bind(device, r);
+            Peer& peer = peers[r];
+            auto* input = static_cast<std::byte*>(
+                exchange->receive(r, input_bytes(n), row_slot, peer.stream));
+            peer.row_input = input;
+            auto* mine     = peer.ids();
+            CUDA_CHECK(cudaMemcpyAsync(mine, input + rows, pairs * sizeof(int),
+                                       cudaMemcpyDeviceToDevice, peer.stream));
+            peer.call = peer.delivery->begin(l.bank, mine, std::uint32_t(pairs), peer.stream);
+        }
+    }
+
+    // Quantize a rank's latent input once, into the workspace past its routing arrays. Staged
+    // cached and missing band calls share this input rather than quantizing it twice.
+    ops::StqExpertInput row_up_input(const Layer& l, std::size_t r, const B* input, void* workspace,
+                                     int n, cudaStream_t on) {
+        const int pairs = n * routes;
+        auto* input_space = static_cast<std::byte*>(workspace) +
+                            aligned(ops::gguf::moe_routing_bytes(experts, pairs));
+        return ops::stq_expert_input(input, n, latent, stq_banks[r][std::size_t(l.bank)].up_basis,
+                                     input_space, on);
+    }
+
+    // The up product of one rank's output-row band, in compact [pairs][band_rows] BF16 rows.
+    // Returns its routing for reuse by a non-staged down phase.
+    ops::gguf::MoeRouting row_up_products(const Layer& l, std::size_t r, const void* const* table,
+                                     const ops::StqExpertInput& rotated, const int* ids, B* compact,
+                                     void* workspace, int n, cudaStream_t on) {
+        const int pairs = n * routes;
+        const int count = int(model.banks[std::size_t(l.bank)].delivery.experts.size());
+        const auto routing = ops::gguf::moe_sort_routes(ids, pairs, count, workspace, on);
+        const auto& bank   = stq_banks[r][std::size_t(l.bank)];
+        const ops::StqExpertBank up{table + 2 * std::int64_t(count), table, &bank.up};
+        ops::stq_expert_rows(up, int(row_up[r].rows), latent, bank.up_basis, routing,
+                             std::min(pairs, count), pairs, rotated, routes, compact,
+                             ops::StqRowsOut::ClampedRelu2, on);
+        return routing;
+    }
+
+    // The down product of one rank's output-row band, using complete middle codes and scales.
+    // `prepared` is the non-staged up routing; a staged call sorts the full IDs here instead.
+    void row_down_products(const Layer& l, std::size_t r, const void* const* table,
+                           const int* ids, const ops::StqExpertInput& middle, B* compact,
+                           void* workspace, int n, cudaStream_t on,
+                           const ops::gguf::MoeRouting* prepared = nullptr) {
+        const int pairs = n * routes;
+        const int count = int(model.banks[std::size_t(l.bank)].delivery.experts.size());
+        const auto routing = prepared ? *prepared
+                                      : ops::gguf::moe_sort_routes(ids, pairs, count, workspace, on);
+        const auto& bank = stq_banks[r][std::size_t(l.bank)];
+        const ops::StqExpertBank down{table + 3 * std::int64_t(count), table + count, &bank.down};
+        ops::stq_expert_rows(down, int(row_down[r].rows), width, bank.down_basis, routing,
+                             std::min(pairs, count), pairs, middle, 1, compact,
+                             ops::StqRowsOut::Bf16, on);
+    }
+
+    // The row-split MoE call. The existing combine runs only after complete down rows have been
+    // assembled, so its expert order and floating-point operations are unchanged.
+    void row_routed_experts(const Layer& l, const B* down, B* sum, B* tmp, int n) {
+        const int pairs = n * routes;
+        const int* ids  = static_cast<const int*>(indices.p);
+        B* products     = tmp + std::int64_t(pairs) * width;
+        // Narrow calls keep the delivery's cached/missing split: cached bands run before the
+        // await, missing bands after it. Other calls await once and compute every global ID.
+        const bool split = staged(n);
+        std::vector<ops::gguf::MoeRouting> up_routing(peers.size());
+        if (split) {
+            const auto rotated = row_up_input(l, 0, down, routing.p, n, stream);
+            row_up_products(l, 0, delivery->tables(l.bank), rotated, call.cached_ids,
+                            static_cast<B*>(row_part.p), routing.p, n, stream);
+            delivery->await(stream);
+            row_up_products(l, 0, delivery->tables(l.bank), rotated, call.missing_ids,
+                            static_cast<B*>(row_part.p), routing.p, n, stream);
+        } else {
+            delivery->await(stream);
+            const auto rotated = row_up_input(l, 0, down, routing.p, n, stream);
+            up_routing[0] = row_up_products(l, 0, delivery->tables(l.bank), rotated, ids,
+                                            static_cast<B*>(row_part.p), routing.p, n, stream);
+        }
+        for (std::size_t r = 1; r < peers.size(); ++r) {
+            RankBinding bind(device, r);
+            Peer& peer = peers[r];
+            if (split) {
+                const auto rotated =
+                    row_up_input(l, r, static_cast<const B*>(peer.row_input), peer.grouping(), n,
+                                 peer.stream);
+                row_up_products(l, r, peer.delivery->tables(l.bank), rotated,
+                                peer.call.cached_ids, static_cast<B*>(exchange->part(r)),
+                                peer.grouping(), n, peer.stream);
+                peer.delivery->await(peer.stream);
+                row_up_products(l, r, peer.delivery->tables(l.bank), rotated,
+                                peer.call.missing_ids, static_cast<B*>(exchange->part(r)),
+                                peer.grouping(), n, peer.stream);
+            } else {
+                peer.delivery->await(peer.stream);
+                const auto rotated =
+                    row_up_input(l, r, static_cast<const B*>(peer.row_input), peer.grouping(), n,
+                                 peer.stream);
+                up_routing[r] = row_up_products(l, r, peer.delivery->tables(l.bank), rotated,
+                                                peer.ids(), static_cast<B*>(exchange->part(r)),
+                                                peer.grouping(), n, peer.stream);
+            }
+            exchange->reply(r, std::size_t(pairs) * row_up[r].rows * sizeof(B), row_slot,
+                            peer.stream);
+        }
+        const auto up_parts = exchange->collect(stream);
+        kernels::scatter_stq_rows(static_cast<const B*>(row_part.p), tmp, ids, pairs, width,
+                                  int(row_up[0].first), int(row_up[0].rows), stream);
+        for (std::size_t r = 1; r < peers.size(); ++r) {
+            kernels::scatter_stq_rows(static_cast<const B*>(up_parts[r - 1]), tmp, ids, pairs,
+                                      width, int(row_up[r].first), int(row_up[r].rows), stream);
+        }
+
+        // The full intermediate is quantized once, on rank 0, with the original middle basis.
+        auto* input_space = static_cast<std::byte*>(routing.p) +
+                            aligned(ops::gguf::moe_routing_bytes(experts, pairs));
+        const auto middle = ops::stq_expert_input(
+            tmp, pairs, width, stq_banks[0][std::size_t(l.bank)].down_basis, input_space, stream);
+        row_down_products(l, 0, delivery->tables(l.bank), ids, middle,
+                          static_cast<B*>(row_part.p), routing.p, n, stream,
+                          split ? nullptr : &up_routing[0]);
+
+        const std::size_t slot = middle_exchange->send(middle.codes, middle_bytes(n), stream);
+        for (std::size_t r = 1; r < peers.size(); ++r) {
+            RankBinding bind(device, r);
+            Peer& peer = peers[r];
+            auto* input = static_cast<std::byte*>(
+                middle_exchange->receive(r, middle_bytes(n), slot, peer.stream));
+            peer.row_input = input;
+            const ops::StqExpertInput received{
+                static_cast<const std::int8_t*>(input),
+                reinterpret_cast<const float*>(input + aligned(std::size_t(pairs) * width))};
+            row_down_products(l, r, peer.delivery->tables(l.bank), peer.ids(), received,
+                              static_cast<B*>(middle_exchange->part(r)), peer.grouping(), n,
+                              peer.stream, split ? nullptr : &up_routing[r]);
+            middle_exchange->reply(r, std::size_t(pairs) * row_down[r].rows * sizeof(B), slot,
+                                   peer.stream);
+        }
+        const auto down_parts = middle_exchange->collect(stream);
+        kernels::scatter_stq_rows(static_cast<const B*>(row_part.p), products, ids, pairs, latent,
+                                  int(row_down[0].first), int(row_down[0].rows), stream);
+        for (std::size_t r = 1; r < peers.size(); ++r) {
+            kernels::scatter_stq_rows(static_cast<const B*>(down_parts[r - 1]), products, ids,
+                                      pairs, latent, int(row_down[r].first),
+                                      int(row_down[r].rows), stream);
+        }
+        kernels::combine<G>(l, products, static_cast<const float*>(weights.p), sum, n, routes,
+                            stream);
+    }
+
     void route(const Layer& l, const B* in, B* down, int n) {
         auto* ids  = static_cast<int*>(indices.p);
         auto* gate = static_cast<float*>(router.p);
@@ -2326,6 +2692,10 @@ struct Core : Products {
         if (place.p) {
             kernels::map_ids(ids, static_cast<const int*>(place.p) + std::size_t(l.bank) * experts,
                              n * routes, stream);
+        }
+        if (options.expert_row_split) {
+            row_route(l, down, ids, n);
+            return;
         }
         const int* held = ids;
         if (!ranges.empty()) {
@@ -2597,6 +2967,11 @@ struct Core : Products {
         const auto* share = static_cast<const float*>(weights.p);
         const auto* ids   = static_cast<const int*>(indices.p);
         B* products       = tmp + n * routes * width;
+        if (options.expert_row_split) {
+            row_routed_experts(l, down, sum, tmp, n);
+            linear(l.expand, sum, routed, hidden, latent, n);
+            return;
+        }
         if (!delivery && ranges.empty()) {
             products_of(l, 0, resident(l, 0), experts, ids, down, tmp, products, routing.p, n,
                         stream);
@@ -3890,6 +4265,9 @@ struct Executor::Impl {
 
 Executor::Executor(const Model& m, DeviceContext& device, Options options)
     : impl_(std::make_unique<Impl>()) {
+    if (options.expert_row_split && !options.expert_parallel) {
+        throw std::invalid_argument("Mistral 5 row-split experts need expert parallelism");
+    }
     const bool pipeline = m.stages.stages() > 1;
     if (pipeline && (device.size() != 2 || m.stages.layer_count() != m.layers.size() ||
                      options.expert_parallel)) {
@@ -3986,6 +4364,9 @@ Memory Executor::rank_memory(std::size_t rank) const {
             out.kv_backed_bytes = selected.kv_backed.load(std::memory_order_relaxed);
             if (selected.delivery) { out.experts = selected.delivery->memory(); }
             if (selected.exchange) { out.workspace_bytes += selected.exchange->device_bytes(rank); }
+            if (selected.middle_exchange) {
+                out.workspace_bytes += selected.middle_exchange->device_bytes(rank);
+            }
             return out;
         }
         Memory out;
@@ -4000,6 +4381,7 @@ Memory Executor::rank_memory(std::size_t rank) const {
             if (peer.delivery) { out.experts = peer.delivery->memory(); }
         }
         if (p.exchange) { out.workspace_bytes += p.exchange->device_bytes(rank); }
+        if (p.middle_exchange) { out.workspace_bytes += p.middle_exchange->device_bytes(rank); }
         return out;
     });
 }
@@ -4118,8 +4500,28 @@ ExpertRouteCounts Executor::expert_totals() const {
             return out;
         }
         if (!p.delivery) { return ExpertRouteCounts{}; }
+        if (p.options.expert_row_split) {
+            // Every rank receives the same routes; count them once, not once per row-split rank.
+            return p.delivery->totals();
+        }
+        if (!p.owners.empty()) {
+            // A hot placement's delivery tables are in owner order, not global expert order.
+            // Restore every rank, including rank 0, to the global profile's expert IDs.
+            ExpertRouteCounts out(p.global_model.banks.size());
+            for (std::size_t bank = 0; bank < out.size(); ++bank) {
+                out[bank].assign(p.global_model.banks[bank].delivery.experts.size(), 0);
+            }
+            const auto merge = [&](std::size_t r, const ExpertDelivery& from) {
+                models::merge_expert_totals(out, from.totals(), p.owners, r);
+            };
+            merge(0, *p.delivery);
+            for (std::size_t r = 1; r < p.peers.size(); ++r) {
+                if (p.peers[r].delivery) { merge(r, *p.peers[r].delivery); }
+            }
+            return out;
+        }
         auto out = p.delivery->totals();
-        // Under expert parallelism every device's counts at its experts' places.
+        // Under contiguous expert parallelism every device's counts at its range's first expert.
         for (std::size_t r = 1; r < p.peers.size(); ++r) {
             if (!p.peers[r].delivery) { continue; }
             const auto first  = p.ranges[r].first;
@@ -4137,7 +4539,15 @@ ExpertRouteCounts Executor::expert_totals() const {
 }
 
 std::vector<std::pair<std::uint32_t, std::uint32_t>> Executor::expert_ranges() const {
-    return (*impl_)([](auto& p) { return p.ranges; });
+    return (*impl_)([](auto& p) {
+        // Row splitting has no whole-expert range: every rank serves every expert partially.
+        return p.options.expert_row_split ? std::vector<std::pair<std::uint32_t, std::uint32_t>>{}
+                                          : p.ranges;
+    });
+}
+
+ExpertOwners Executor::expert_owners() const {
+    return (*impl_)([](auto& p) { return p.owners; });
 }
 
 std::string Executor::expert_cpu_description() const {
@@ -4242,18 +4652,30 @@ void Executor::warm_up() {
         }
         if (!p.delivery) { return; }
         const auto& profile = options().profile;
-        if (p.ranges.empty()) {
-            p.delivery->prime(profile ? &*profile : nullptr);
+        if (p.ranges.empty() || p.options.expert_row_split) {
+            if (p.options.expert_row_split) {
+                for (std::size_t r = 0; r < p.ranges.size(); ++r) {
+                    RankBinding bind(p.device, r);
+                    (r ? *p.peers[r].delivery : *p.delivery)
+                        .prime(profile ? &*profile : nullptr);
+                }
+            } else {
+                p.delivery->prime(profile ? &*profile : nullptr);
+            }
             return;
         }
         // Each device's slice of the routing profile.
         for (std::size_t r = 0; r < p.ranges.size(); ++r) {
             std::optional<ExpertRouteCounts> slice;
             if (profile) {
-                slice.emplace();
-                for (const auto& layer : *profile) {
-                    slice->emplace_back(layer.begin() + p.ranges[r].first,
-                                        layer.begin() + p.ranges[r].second);
+                if (!p.owners.empty()) {
+                    slice.emplace(models::expert_profile_slice(*profile, p.owners, r));
+                } else {
+                    slice.emplace();
+                    for (const auto& layer : *profile) {
+                        slice->emplace_back(layer.begin() + p.ranges[r].first,
+                                            layer.begin() + p.ranges[r].second);
+                    }
                 }
             }
             RankBinding bind(p.device, r);

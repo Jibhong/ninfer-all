@@ -1069,6 +1069,15 @@ int run_tests() {
                                        "--expert-placement", "hot"});
                       }),
                       "--expert-placement hot without --tensor-parallel was accepted");
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--devices", "0,1",
+                             "--tensor-parallel", "--expert-placement", "rows"})
+                              .expert_placement == ninfer::ExpertPlacement::Rows,
+                      "--expert-placement rows did not reach the options");
+    failures += check(rejects([&] {
+                          (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
+                                       "--expert-placement", "rows"});
+                      }),
+                      "--expert-placement rows without --tensor-parallel was accepted");
     failures += check(rejects([&] {
                           (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--devices",
                                        "0,1", "--tensor-parallel", "--expert-placement", "cold"});

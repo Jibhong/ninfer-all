@@ -42,6 +42,20 @@ ops::StqProductBanks decode_banks(const StqExperts& bank, const void* const* tab
     return out;
 }
 
+__global__ void scatter_stq_rows_kernel(const uint4* __restrict__ rows,
+                                        uint4* __restrict__ output, const int* __restrict__ ids,
+                                        int pairs, int full_rows, int first, int band_rows) {
+    const int chunks = band_rows / 8; // eight BF16 values a uint4
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= std::int64_t(pairs) * chunks) { return; }
+    const int pair = int(i / chunks);
+    if (ids[pair] < 0) { return; }
+    const int chunk = int(i % chunks);
+    const std::int64_t source = std::int64_t(pair) * chunks + chunk;
+    const std::int64_t target = std::int64_t(pair) * (full_rows / 8) + first / 8 + chunk;
+    output[target] = rows[source];
+}
+
 } // namespace
 
 template <class G>
@@ -118,6 +132,21 @@ void stq_experts(const StqExperts& bank, const void* const* table, int count, co
                              products + std::int64_t(first) * routes * latent,
                              ops::StqRowsOut::Bf16, stream);
     }
+}
+
+void scatter_stq_rows(const B* rows, B* output, const int* ids, int pairs, int full_rows,
+                      int first, int band_rows, cudaStream_t stream) {
+    if (!rows || !output || !ids || pairs <= 0 || full_rows <= 0 || band_rows <= 0 ||
+        full_rows % 16 != 0 || first < 0 || first % 16 != 0 || band_rows % 16 != 0 ||
+        first > full_rows || band_rows > full_rows - first) {
+        throw std::invalid_argument("scatter_stq_rows: whole 16-row bands inside the output rows");
+    }
+    const int chunks = band_rows / 8;
+    const std::int64_t count = std::int64_t(pairs) * chunks;
+    scatter_stq_rows_kernel<<<unsigned((count + 255) / 256), 256, 0, stream>>>(
+        reinterpret_cast<const uint4*>(rows), reinterpret_cast<uint4*>(output), ids, pairs,
+        full_rows, first, band_rows);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 #define NINFER_MISTRAL5_STQ(G)                                                                     \

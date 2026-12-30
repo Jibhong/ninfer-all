@@ -52,22 +52,26 @@ inline constexpr std::string_view kTensorAttentionHelp =
     "                                every device holds every head of its pages and\n"
     "                                the devices merge their partial outputs\n";
 
-// "contiguous" or "hot" (--expert-placement).
+// "contiguous", "hot" or Mistral 5's "rows" (--expert-placement).
 inline ExpertPlacement parse_expert_placement(std::string_view text) {
     if (text == "contiguous") { return ExpertPlacement::Contiguous; }
     if (text == "hot") { return ExpertPlacement::Hot; }
-    throw std::invalid_argument("--expert-placement must be contiguous or hot");
+    if (text == "rows") { return ExpertPlacement::Rows; }
+    throw std::invalid_argument("--expert-placement must be contiguous, hot or rows");
 }
 
 inline constexpr std::string_view kExpertPlacementHelp =
-    "  --expert-placement contiguous|hot  with --tensor-parallel over Gemma 4, Flint,\n"
-    "                                Hy4-Flash, Inkling 2 or Mistral 5 device\n"
-    "                                experts, which experts each device holds: a run\n"
-    "                                of consecutive experts\n"
-    "                                (default), or each layer's most routed on the\n"
-    "                                first device, the next on the next, by\n"
-    "                                --expert-profile, embedded v4 counts or the family\n"
-    "                                profile. Each device holds as many either way\n";
+    "  --expert-placement contiguous|hot|rows  with --tensor-parallel over Gemma 4, Flint,\n"
+    "                                Hy4-Flash, Inkling 2 or Mistral 5, which experts\n"
+    "                                each device holds or serves: a run of consecutive\n"
+    "                                experts (default), each layer's most routed on the\n"
+    "                                first device by --expert-profile, embedded v4 counts\n"
+    "                                or the family profile, or Mistral 5 STQ output-row\n"
+    "                                bands exchanged within every expert. Mistral 5 hot\n"
+    "                                also deals host/disk experts; rows requires every bank\n"
+    "                                STQ, host/disk residency and --expert-dma-share 1;\n"
+    "                                rows refuses hot placement and --fast-prefill;\n"
+    "                                rows uses eager execution until graph capture is qualified\n";
 
 // "auto", "host", "peer-read" or "peer-write" (--tensor-parallel-transport).
 inline TensorParallelTransport parse_tensor_parallel_transport(std::string_view text) {

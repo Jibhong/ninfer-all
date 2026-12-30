@@ -59,11 +59,19 @@ struct Options {
     std::uint32_t expert_cpu_threads{}; // 0: pool_cpu_count()
     ExpertDiskReads disk{};
     // Expert parallelism over every device of the context (--tensor-parallel, host or disk
-    // experts): each device serves a contiguous share of every layer's routed experts from a
-    // delivery and cache of its own, the shares in proportion to `expert_split` or, when it is
-    // empty, to each device's room and bus speed.
+    // experts): each device serves a share of every layer's routed experts from a delivery and
+    // cache of its own, the shares in proportion to `expert_split` or, when it is empty, to each
+    // device's room and bus speed. With `expert_hot`, the routing profile deals whole experts by
+    // rank instead of using consecutive ranges; `placement_profile` has one row per text MoE bank
+    // (the MTP bank, if present, keeps its plain ranges).
     bool expert_parallel{};
+    bool expert_hot{};
+    // Mistral 5 STQ output-row tensor parallelism (--expert-placement rows): every rank serves
+    // every expert's band, with host/disk delivery and no CPU share. Hot placement and
+    // --fast-prefill are not implemented for this path.
+    bool expert_row_split{};
     std::vector<double> expert_split;
+    ExpertRouteCounts placement_profile;
     // The frontend's cache of encoded images: an image it holds is copied in, not encoded again,
     // and an encoded one goes to it.
     qwen3_5::VisionEmbeddings embeddings;
@@ -135,8 +143,13 @@ public:
     ExpertDeliveryStats expert_stats() const;
     ExpertRouteCounts expert_totals() const;
     std::string expert_cpu_description() const; // ExpertDelivery::cpu_description
-    // Each device's experts [first, last) under expert parallelism; empty otherwise.
+    // Each device's whole-expert [first, last) under expert parallelism; empty otherwise and for
+    // row splitting, where every rank serves every expert partially. These are positions in the
+    // placement order, also when a hot placement's owners are not consecutive.
     std::vector<std::pair<std::uint32_t, std::uint32_t>> expert_ranges() const;
+    // The effective per-layer owners, including a host or disk hot placement planned by the
+    // executor. Empty for contiguous delivery and for models without expert parallelism.
+    ExpertOwners expert_owners() const;
 
     // The most tokens one forward() takes: a chunk, or a span of several.
     std::uint32_t prompt_step() const;

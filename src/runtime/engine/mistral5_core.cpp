@@ -72,9 +72,27 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                     "--tensor-parallel");
     }
     const bool hot = options.expert_placement == ExpertPlacement::Hot;
-    if (hot && (!options.tensor_parallel || options.expert_residency != ExpertResidency::Device)) {
-        throw std::invalid_argument("--expert-placement hot deals Mistral 5's experts over the "
-                                    "devices of --tensor-parallel with --expert-residency device");
+    const bool rows = options.expert_placement == ExpertPlacement::Rows;
+    if (hot && !options.tensor_parallel) {
+        throw std::invalid_argument("--expert-placement hot needs Mistral 5's --tensor-parallel");
+    }
+    if (rows && !options.tensor_parallel) {
+        throw std::invalid_argument("--expert-placement rows needs Mistral 5's --tensor-parallel");
+    }
+    if (rows && options.expert_residency == ExpertResidency::Device) {
+        throw std::invalid_argument(
+            "--expert-placement rows requires host or disk experts (--expert-residency host|disk)");
+    }
+    if (rows && hybrid.dma_share.value_or(0.0F) != 1.0F) {
+        throw std::invalid_argument(
+            "--expert-placement rows requires --expert-dma-share 1: its CPU products need whole experts");
+    }
+    if (rows && options.fast_prefill) {
+        throw std::invalid_argument("--expert-placement rows does not support --fast-prefill");
+    }
+    if (rows && options.cuda_graph_mode == CudaGraphMode::On) {
+        throw std::invalid_argument(
+            "--expert-placement rows requires CUDA graphs off until its two exchange phases are qualified");
     }
     if (options.enable_vision && options.vision_residency == VisionResidency::Cpu) {
         throw std::invalid_argument("Mistral 5's image encoder runs on the GPU: "
@@ -135,9 +153,9 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     const bool stream_vision =
         options.enable_vision && options.vision_residency == VisionResidency::Overlay;
     const bool host_embedding = options.embedding_residency == EmbeddingResidency::Host;
-    // Expert parallelism with the experts on the devices: each device's share, by --tensor-split
-    // or by speed within its free memory, and with a hot placement the routing profile that deals
-    // each layer's experts by their routes.
+    // Device experts are split while loading. Host or disk experts keep their full pinned/file
+    // banks and are split by the executor; every hot placement gets the routing profile that deals
+    // each text layer's whole experts by their routes.
     std::vector<double> split;
     models::ExpertRouteCounts counts;
     const auto loaded = [&](std::string_view name) {
@@ -231,21 +249,21 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
             throw DeviceMemoryExhausted("the first device lacks the memory for Flash's matrices");
         }
     }
+    if (options.tensor_parallel && hot) {
+        const std::string layout =
+            reader.directory().component("text").config.at("hybrid_layer_pattern");
+        const auto layers = std::size_t(std::count(layout.begin(), layout.end(), 'E'));
+        const std::vector<std::size_t> widths(layers, experts);
+        counts = models::placement_profile(hybrid.routing_profile, reader.base_artifact_id(),
+                                           "mistral5", widths,
+                                           reader.directory().expert_counts);
+    }
     if (options.tensor_parallel && options.expert_residency == ExpertResidency::Device) {
         split = options.tensor_split;
         if (split.empty()) {
             split = models::default_expert_split(reader, loaded, routed, rank_free_bytes(device),
                                                  rank_copy_bandwidth(device),
                                                  options.first_device_reserve_bytes);
-        }
-        if (hot) {
-            const std::string layout =
-                reader.directory().component("text").config.at("hybrid_layer_pattern");
-            const auto layers = std::size_t(std::count(layout.begin(), layout.end(), 'E'));
-            const std::vector<std::size_t> widths(layers, experts);
-            counts = models::placement_profile(hybrid.routing_profile, reader.base_artifact_id(),
-                                               "mistral5", widths,
-                                               reader.directory().expert_counts);
         }
     }
     const models::ExpertPinning pinning = models::expert_pinning(options);
@@ -318,7 +336,9 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     }
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
     run.image_blocks = options.context_cache.host_cache_sharing.value();
-    run.cuda_graphs  = resolve_cuda_graphs(options);
+    // Row splitting has two exchange phases per MoE call. Auto keeps that path eager until their
+    // capture and replay are qualified; an explicit On request is rejected above.
+    run.cuda_graphs  = !rows && resolve_cuda_graphs(options);
     // The start that measures what the first device needs (Engine::Impl::first_device_need) counts
     // no memory that a prompt call takes only where it is free.
     run.wide_spans =
@@ -330,7 +350,10 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.expert_cpu_threads = hybrid.cpu_threads;
     run.disk               = {hybrid.mirror, hybrid.direct};
     run.expert_parallel    = options.tensor_parallel;
+    run.expert_hot         = hot;
+    run.expert_row_split   = rows;
     run.expert_split       = options.tensor_split;
+    run.placement_profile  = counts;
     run.embeddings = models::qwen3_5::VisionEmbeddings(instance->frontend.vision_embedding_cache(),
                                                        options);
     run.expert_route_bias  = hybrid.route_bias;
@@ -451,27 +474,37 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                id, directions, sites, double(instance->default_lora[id]));
         }
     }
-    if (const auto ranges = instance->executor->expert_ranges(); !ranges.empty()) {
-        std::string list;
-        for (const auto& [first, last] : ranges) {
-            if (!list.empty()) { list += ", "; }
-            list += first == last ? "none"
-                                  : std::to_string(first) + "-" + std::to_string(last - 1);
+    const bool row_split = instance->executor->options().expert_row_split;
+    const auto ranges    = instance->executor->expert_ranges();
+    if (row_split || !ranges.empty()) {
+        if (row_split) {
+            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                               "Mistral 5: expert row parallelism, every device serves every "
+                               "expert's output-row bands");
+        } else {
+            std::string list;
+            for (const auto& [first, last] : ranges) {
+                if (!list.empty()) { list += ", "; }
+                list += first == last ? "none"
+                                      : std::to_string(first) + "-" + std::to_string(last - 1);
+            }
+            const auto effective_owners = instance->executor->expert_owners();
+            if (!effective_owners.empty()) {
+                const std::size_t layers =
+                    counts.empty() ? effective_owners.size()
+                                   : std::min(counts.size(), effective_owners.size());
+                std::vector<std::vector<std::vector<std::uint32_t>>> owners(
+                    effective_owners.begin(), effective_owners.begin() + std::ptrdiff_t(layers));
+                list = models::describe_expert_owners(owners, counts);
+            }
+            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                               "Mistral 5: expert parallelism, routed experts by device %s%s",
+                               list.c_str(),
+                               effective_owners.empty() ? ", each served by its own delivery and cache"
+                               : hot                 ? " a layer, the most routed first, each device's "
+                                                       "on that device"
+                                                     : ", each device's on that device");
         }
-        if (!model->owners.empty()) {
-            std::vector<std::vector<std::vector<std::uint32_t>>> owners(
-                model->owners.begin(), model->owners.begin() + std::ptrdiff_t(counts.empty()
-                                                                                  ? model->owners.size()
-                                                                                  : counts.size()));
-            list = models::describe_expert_owners(owners, counts);
-        }
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Mistral 5: expert parallelism, routed experts by device %s%s",
-                           list.c_str(),
-                           model->owners.empty() ? ", each served by its own delivery and cache"
-                           : hot                 ? " a layer, the most routed first, each device's "
-                                                   "on that device"
-                                                 : ", each device's on that device");
         for (std::size_t r = 1; r < device.size(); ++r) {
             const auto mlps = std::ranges::count(ranks.mlp, int(r));
             if (!mlps && ranks.head != int(r)) { continue; }

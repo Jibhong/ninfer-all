@@ -24,6 +24,24 @@
 
 namespace ninfer::models {
 
+struct ExpertBanks;
+
+// A contiguous output-row band of one expert, in whole 16-row STQ tiles.
+struct ExpertRowBand {
+    std::uint64_t first = 0, rows = 0;
+};
+
+// A byte range of a stored expert blob, without decoding or repacking it. Pinned allocations stay
+// pinned; disk extents keep their file offsets and any locked host-memory pointers.
+[[nodiscard]] ExpertBlob slice_expert_blob(const ExpertBlob& source, std::uint64_t offset,
+                                           std::uint64_t bytes);
+
+// One rank's partial delivery of an STQ bank. The four source blobs are w1 codes, w2 codes, w1
+// norms and w2 norms; the aliases and their destination-relative offsets stay unchanged.
+[[nodiscard]] ExpertDeliveryLayer
+slice_stq_expert_delivery(const ExpertBanks& bank, ExpertRowBand up, ExpertRowBand down,
+                          std::uint64_t input, std::uint64_t width);
+
 struct ExpertBanks {
     // gate_up: the [gate; up] rows, or the gate rows alone of a layer with `split` banks. up is the
     // same bank's without `split`. STQ and TCQ experts may differ in width: these are the first

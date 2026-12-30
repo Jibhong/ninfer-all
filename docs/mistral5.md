@@ -646,24 +646,41 @@ predict a gain across prompts and hosts.
 
 ## Expert parallelism
 
-`--tensor-parallel` divides the 512 routed experts of every layer, the MTP block's included, over
-the GPUs that `--devices` names. The experts stay on the GPUs (`--expert-residency device`) or in
-RAM or the files (`host`, `disk`):
+In the whole-expert placements, `--tensor-parallel` divides the 512 routed experts of every layer,
+the MTP block's included, over the GPUs that `--devices` names. The experts stay on the GPUs
+(`--expert-residency device`) or in RAM or the files (`host`, `disk`):
 
 ```bash
 ninfer "$model" --devices 0,1 --tensor-parallel --expert-residency host \
   --prompt 'Write a Python function to sum a list.'
 ```
 
-With host or disk experts, each GPU serves one range of experts with transfer banks, a device cache
-and a copy stream of its own, and copies its misses from pinned RAM or the file. With device
-experts, each GPU holds its share of every layer's experts: a run of consecutive experts
-(`--expert-placement contiguous`, the default), or with `hot` each layer's most routed experts on
-the first GPU, ranked by the `--expert-profile` counts or the artifact's embedded counts. The first
-GPU holds the other weights, the context and the head. It routes each call and sends the tokens'
-768-wide latent rows with their routes to the other GPUs, which return a BF16 product row for each
-of their pairs. The first GPU combines a token's ten rows in the order one GPU uses, so the answers
-are those of one GPU, bit for bit. The start log names each GPU's experts.
+With host or disk experts, each GPU serves its experts with transfer banks, a device cache and a
+copy stream of its own, and copies its misses from pinned RAM or the file. With device experts, each
+GPU holds its share of every layer's experts. In either residency, `--expert-placement contiguous`
+(the default) gives each GPU a run of consecutive experts; `hot` deals each layer's most routed
+experts to the first GPU, the next most routed to the next, ranked by the `--expert-profile` counts,
+the artifact's embedded counts or the family's built-in profile. Hot host/disk placement uses the
+same whole-expert delivery and exchange; it does not divide gate/up/down rows or columns inside an
+expert. The MTP bank keeps contiguous ranges when it is present, and a host/disk run's profile must
+describe its banks, including MTP when it is loaded. The first GPU holds the other weights, the
+context and the head. It routes each call and sends the tokens' 768-wide latent rows with their
+routes to the other GPUs, which return a BF16 product row for each of their pairs. The first GPU
+combines a token's ten rows in the order one GPU uses, so the answers are those of one GPU, bit for
+bit. The start log names each GPU's experts.
+
+`--expert-placement rows` is Mistral 5's STQ row-split alternative. Every GPU serves every expert,
+but owns a different contiguous band of that expert's output rows, in whole 16-row tiles. The first
+exchange sends latent rows and routes; each GPU computes its compact BF16 up band, and the first GPU
+assembles the full intermediate and quantizes it once. A second exchange sends the complete middle
+codes and scales, each GPU computes its down band, and complete down rows are assembled before the
+existing ordered combine. Host or disk delivery slices the stored code and norm blobs without
+decoding or repacking them. The MTP bank follows the same rule when it is loaded. This mode requires
+every routed bank to be STQ, host or disk residency and `--expert-dma-share 1`; hot placement,
+mixed STQ/GGUF banks and `--fast-prefill` are refused. `rows` uses eager execution: automatic graph
+mode resolves to off, and an explicit `--cuda-graph` request is refused until its two exchange
+phases are qualified. Its numerical and performance qualification is still pending, and no row-mode
+benchmark is published yet.
 
 With host or disk experts the other GPUs also take weights that the first one has no room for: the
 output matrix, then the dense MLPs, then the shared experts, as many as it must give away. A call's
@@ -672,15 +689,16 @@ answers stay the same; another architecture may round their last bits differentl
 `--fast-prefill` these matrices keep their exact products. Flash needs this on two 24 GB cards
 ([Flash 422B-A24B](#flash-422b-a24b)). The start log names what each GPU holds.
 
-`--tensor-split` sets
-the shares. The [automatic split](https://iamwavecut.github.io/ninfer-all/docs/memory.html#memory-plan)
-uses cache room and the measured bandwidth of the copies the split needs. The first GPU must
-hold at least one expert. Each GPU's delivery also leaves a share of a decode or verification
-call's misses to CPU threads, as on one GPU (`--expert-dma-share`, default `auto`): each GPU has a
-pool of its own on cores of its own. The pools share the threads of `--expert-cpu-threads`, or one
-thread per physical core (under a CPU quota, the [quota's share of the
-cores](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#cpu-threads-under-a-quota)),
-as evenly as they go; a GPU left without a thread copies all its misses.
+`--tensor-split` sets the whole-expert shares, or the output-row band shares in `rows` mode. For
+whole-expert placements, the [automatic split](https://iamwavecut.github.io/ninfer-all/docs/memory.html#memory-plan)
+uses cache room and the measured bandwidth of the copies the split needs; `rows` defaults to equal
+bands when it is unset. In whole-expert modes the first GPU must hold at least one expert. Outside `rows`, each GPU's delivery also leaves a share of a decode
+or verification call's misses to CPU threads, as on one GPU (`--expert-dma-share`, default `auto`):
+each GPU has a pool of its own on cores of its own. The pools share the threads of
+`--expert-cpu-threads`, or one thread per physical core (under a CPU quota, the [quota's share of
+the cores](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#cpu-threads-under-a-quota)),
+as evenly as they go; a GPU left without a thread copies all its misses. `rows` requires
+`--expert-dma-share 1`, so every miss is copied to the GPU.
 
 Device, host and disk experts take a prompt in chunks of 8,192 rows. Rows round with their chunk,
 so a narrower `--prefill-chunk` can change the answer to a prompt longer than its chunk. With the

@@ -1855,6 +1855,17 @@ int main() {
         failures += check(rejected, "--expert-placement hot without --tensor-parallel was accepted");
     }
     failures += check(parse({"ninfer-serve", "model.ninfer", "--devices", "0,1", "--tensor-parallel",
+                             "--expert-placement", "rows"})
+                              .expert_placement == ninfer::ExpertPlacement::Rows,
+                      "--expert-placement rows did not reach serving options");
+    {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--expert-placement", "rows"});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "--expert-placement rows without --tensor-parallel was accepted");
+    }
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--devices", "0,1", "--tensor-parallel",
                              "--tensor-parallel-transport", "peer-read"})
                               .tensor_parallel_transport ==
                           ninfer::TensorParallelTransport::PeerRead,

@@ -121,8 +121,10 @@ enum class TensorAttention : std::uint8_t {
     Positions,
 };
 
-// Expert parallelism over Gemma 4, Flint or Inkling 2 device experts: which routed experts each
-// device holds. Each device holds as many of a layer's experts either way (--tensor-split).
+// Expert parallelism over Gemma 4, Flint, Inkling 2 or Mistral 5 Nano: which routed experts each
+// device holds or serves. Contiguous and Hot divide whole experts by --tensor-split; Mistral 5 hot
+// placement also applies to host or disk delivery. Mistral 5 Rows instead gives every device a
+// nonempty output-row band of every expert.
 enum class ExpertPlacement : std::uint8_t {
     // Each device a run of consecutive experts, in device order: the same for every layer.
     Contiguous,
@@ -130,6 +132,10 @@ enum class ExpertPlacement : std::uint8_t {
     // built-in one) saw them routed: the first device holds the most routed, the next device the
     // next most routed, and so on.
     Hot,
+    // Mistral 5 STQ experts: every device serves every expert, but holds a different contiguous
+    // band of its output rows. The devices exchange partial products and the complete quantized
+    // middle; host or disk residency and whole 16-row trellis tiles are preserved.
+    Rows,
 };
 
 // Tensor parallelism over a Qwen3.5-core model or Qwen3.8-Flash-Next: how the devices exchange

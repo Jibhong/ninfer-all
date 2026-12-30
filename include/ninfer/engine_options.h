@@ -754,7 +754,10 @@ struct EngineOptions {
     // it when a start with its fixed reservation does not fit or narrows the prompt chunk.
     std::optional<std::uint64_t> first_device_reserve_bytes;
     // With expert parallelism over Gemma 4, Flint or Inkling 2, which routed experts each device
-    // holds (ExpertPlacement).
+    // holds (ExpertPlacement). Mistral 5's Rows mode divides every routed bank's output rows over
+    // the devices, requires every bank to be STQ with host or disk residency and
+    // --expert-dma-share 1, excludes hot placement and --fast-prefill, and uses eager execution
+    // until its two exchange phases are qualified for CUDA Graph capture.
     ExpertPlacement expert_placement = ExpertPlacement::Contiguous;
     // With tensor parallelism over a Qwen3.5-core model, how the devices divide each
     // full-attention layer (TensorAttention).

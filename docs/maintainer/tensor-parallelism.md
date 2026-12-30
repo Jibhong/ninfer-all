@@ -723,13 +723,16 @@ shared KV page pool (`--kv-page-budget`) divides with the heads: rank r maps its
 ### Expert parallelism of the other MoE families
 
 Gemma 4, Flint, DeepSeek-V4.1-Flash, Mistral 5 Nano, Inkling 2 and Hy4-Flash keep every layer on rank 0
-and divide only the routed experts of each MoE block: rank r holds `e_{r+1} - e_r` experts of every block, a share of
-`--tensor-split`'s weights (`split_shares` over single experts). By default these are experts
-`[e_r, e_{r+1})`. With `--expert-placement hot` (Gemma 4, Flint, Inkling 2 and Mistral 5 Nano with device experts) each block's experts
-ranked by a routing profile's counts (`--expert-profile`, then embedded v4 counts, then the family's built-in profile; the
-lower id first on a tie) are dealt in rank order, so rank 0 holds the block's most routed
-(`models::place_experts`); the startup line then gives each rank's count and its share of the
-profile's routes. Rank 0 runs attention, the
+and divide only the routed experts of each MoE block. In the whole-expert placements, rank r holds
+`e_{r+1} - e_r` experts of every block, a share of `--tensor-split`'s weights (`split_shares` over
+single experts), by default `[e_r, e_{r+1})`. With `--expert-placement hot` (Gemma 4, Flint, Inkling
+2 and Mistral 5 Nano with device experts, and Mistral 5 Nano with host or disk experts) each block's
+experts ranked by a routing profile's counts (`--expert-profile`, then embedded v4 counts, then the
+family's built-in profile; the lower id first on a tie) are dealt in rank order, so rank 0 holds the
+block's most routed (`models::place_experts`); the startup line then gives each rank's count and its
+share of the profile's routes. Mistral 5's `rows` placement is different: every rank serves every
+expert, but holds a nonempty band of its output rows, so the whole-expert range description does not
+apply to it. Rank 0 runs attention, the
 router, the shared expert, the drafters and Vision, as one device does (Inkling 2 also
 its depth mixes and controllers; it has no shared expert, and its pairs' expert scales travel with
 the weights). It also runs the head, except that Gemma 4, Flint, DeepSeek-V4.1-Flash and Inkling 2
@@ -771,8 +774,12 @@ DSpark rounds draft there by default ([measurements](https://iamwavecut.github.i
   entries are null; so does Hy4-Flash. DeepSeek-V4.1-Flash, and Mistral 5 Nano and Hy4-Flash with their
   experts in pinned host memory or the artifact's files, give every rank an `ExpertDelivery` of its own over
   its experts (tables of those alone, local ids from `moe_local_experts`): its own layer banks and
-  device cache, filled over its own bus. Without `--tensor-split` the device families size the
-  shares by each card's copy bandwidth within its free memory (`models::default_expert_split`),
+  device cache, filled over its own bus. Mistral 5's hot host/disk placement selects those tables by
+  `place_experts`' owner IDs and maps route IDs into the same placement order; it still copies and
+  computes whole experts. Mistral 5 row mode instead gives every rank all global expert IDs, with
+  only its own sliced code and norm bands in each delivery. Without `--tensor-split` the device
+  families size the shares by each card's copy bandwidth within its free memory
+  (`models::default_expert_split`),
   which leaves the first device 3 GiB for the requests' state, KV and workspace. When a start then
   runs out of memory, or prompt chunks shrink while the other devices have room, the Engine measures
   what the first device needs with a start that reads no weights and loads the model again with fewer
@@ -806,6 +813,22 @@ DSpark rounds draft there by default ([measurements](https://iamwavecut.github.i
   the kernel one device runs for a call of that width (narrow below 160 pairs, grouped above), and
   a row depends only on its pair, so every call equals one device's bit for bit at any width. Rank 0
   keeps at least the first expert; a split that leaves it none is refused.
+- **Mistral 5 STQ row bands (`--expert-placement rows`).** This opt-in mode divides `w1` and `w2`
+  output rows, never their input columns. Each rank's delivery contains every global expert ID with
+  only that rank's 16-row-aligned code and norm bands; `slice_stq_expert_delivery()` moves pinned
+  pointers and disk extents without decoding or repacking. The first exchange sends latent rows and
+  routes, each rank computes its compact BF16 `ClampedRelu2` up band, and rank 0 scatters the bands
+  into the full intermediate. Rank 0 quantizes that complete middle once, sends its complete INT8
+  codes and FP32 scales in a second, independent exchange, and each rank computes its down band.
+  Complete down rows are scattered before the existing ordered `combine()`. Host or disk residency
+  is preserved, and `--expert-dma-share 1` is required because the existing CPU product consumes
+  whole experts. Without `--tensor-split`, row bands are equal; no measured row-band split is
+  claimed. Hot/device placement and `--fast-prefill` are refused; mixed STQ/GGUF banks are
+  refused rather than silently partly split. Every rank currently keeps whole-expert delivery/cache
+  metadata for all global IDs, and each call has two exchange phases; those costs and the overlap of
+  delivery with computation need measurement. `rows` resolves automatic CUDA Graph mode to off and
+rejects an explicit graph request until capture and replay are qualified. Numerical and multi-GPU performance
+  qualification is not complete yet, so no row-mode speed or bit-equivalence claim is published.
 
 Measured on 2x RTX 3090 (Vast, PCIe 4.0 x16, no peer access, so the mapped host transport;
 2026-10-26; `scripts/pods/serve_ab.py`, greedy, four short prompts of 256 tokens and a prompt of

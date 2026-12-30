@@ -2,6 +2,7 @@
 
 #include "core/weight_view.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -223,6 +224,84 @@ StoredExpertBanks::StoredExpertBanks(const artifact::Reader& reader,
                           own_format(down.format) ? formats(downs) : std::vector<QType>{},
                           {}});
     }
+}
+
+ExpertBlob slice_expert_blob(const ExpertBlob& source, std::uint64_t offset,
+                             std::uint64_t bytes) {
+    if (bytes == 0 || offset > source.bytes || bytes > source.bytes - offset) {
+        throw std::invalid_argument("expert blob slice is outside its stored bytes");
+    }
+    ExpertBlob out;
+    out.bytes = bytes;
+    if (source.pinned) {
+        out.pinned        = static_cast<const std::byte*>(source.pinned) + offset;
+        out.pinned_device = source.pinned_device
+                                ? static_cast<const std::byte*>(source.pinned_device) + offset
+                                : nullptr;
+        out.pinned_region = source.pinned_region;
+        return out;
+    }
+    const std::uint64_t end = offset + bytes;
+    std::uint64_t within    = 0;
+    for (const auto& extent : source.extents) {
+        if (extent.bytes == 0) { continue; }
+        const std::uint64_t next = within + extent.bytes;
+        if (next <= offset) {
+            within = next;
+            continue;
+        }
+        if (within >= end) { break; }
+        const std::uint64_t skip = offset > within ? offset - within : 0;
+        const std::uint64_t take = std::min(next, end) - std::max(within, offset);
+        ExpertExtent selected    = extent;
+        selected.offset += skip;
+        selected.bytes   = take;
+        if (selected.memory) { selected.memory += skip; }
+        out.extents.push_back(selected);
+        within = next;
+    }
+    if (out.extents.empty()) {
+        throw std::invalid_argument("expert blob slice has no stored extents");
+    }
+    return out;
+}
+
+ExpertDeliveryLayer slice_stq_expert_delivery(const ExpertBanks& bank, ExpertRowBand up,
+                                              ExpertRowBand down, std::uint64_t input,
+                                              std::uint64_t width) {
+    const auto band = [](ExpertRowBand at, std::uint64_t rows) {
+        if (at.rows == 0 || at.rows % 16 != 0 || at.first % 16 != 0 ||
+            at.first > rows || at.rows > rows - at.first) {
+            throw std::invalid_argument("STQ row band is not inside whole 16-row tiles");
+        }
+    };
+    band(up, width);
+    band(down, input);
+    const std::size_t count = bank.delivery.experts.size();
+    if (count == 0 || bank.gate_up_formats.size() != count ||
+        bank.down_formats.size() != count || bank.delivery.aliases.size() != 4) {
+        throw std::invalid_argument("STQ row delivery needs four blobs and formats per expert");
+    }
+    ExpertDeliveryLayer out;
+    out.aliases = bank.delivery.aliases;
+    out.experts.reserve(count);
+    for (std::size_t e = 0; e < count; ++e) {
+        const auto& source = bank.delivery.experts[e];
+        if (source.size() != 4 || !is_stq(bank.gate_up_formats[e]) ||
+            !is_stq(bank.down_formats[e])) {
+            throw std::invalid_argument("STQ row delivery needs w1/w2 codes and norms");
+        }
+        const std::uint64_t up_bytes = std::uint64_t(stq_row_bytes(bank.gate_up_formats[e], input));
+        const std::uint64_t down_bytes =
+            std::uint64_t(stq_row_bytes(bank.down_formats[e], width));
+        out.experts.push_back({
+            slice_expert_blob(source[0], up.first * up_bytes, up.rows * up_bytes),
+            slice_expert_blob(source[1], down.first * down_bytes, down.rows * down_bytes),
+            slice_expert_blob(source[2], up.first * 2, up.rows * 2),
+            slice_expert_blob(source[3], down.first * 2, down.rows * 2),
+        });
+    }
+    return out;
 }
 
 std::vector<ExpertBanks>

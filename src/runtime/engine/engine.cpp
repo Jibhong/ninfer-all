@@ -1639,6 +1639,10 @@ public:
 
     // The instance and core of the artifact's family under options.
     void construct_family() {
+        if (options.expert_placement == ExpertPlacement::Rows &&
+            !runtime::is_mistral5_artifact(options.artifact_path)) {
+            throw std::invalid_argument("--expert-placement rows applies only to Mistral 5 STQ experts");
+        }
         if (runtime::is_gemma4_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "Gemma 4", kMaximumConcurrency);
             auto constructed    = runtime::construct_gemma4(options, device);
