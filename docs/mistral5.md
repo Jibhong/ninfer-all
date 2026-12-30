@@ -673,8 +673,10 @@ bit. The start log names each GPU's experts.
 but owns a different contiguous band of that expert's output rows, in whole 16-row tiles. The first
 exchange sends latent rows and routes; each GPU computes its compact BF16 up band, and the first GPU
 assembles the full intermediate and quantizes it once. A second exchange sends the complete middle
-codes and scales, each GPU computes its down band, and complete down rows are assembled before the
-existing ordered combine. Host or disk delivery slices the stored code and norm blobs without
+codes and scales, and each GPU computes its down band. Each GPU then reduces its band over the route
+weights in FP32; peers return compact weighted latent-band sums, and the first GPU assembles them and
+finishes the same normalization as the ordered combine. The route weights travel with the first
+exchange input. Host or disk delivery slices the stored code and norm blobs without
 decoding or repacking them. The MTP bank follows the same rule when it is loaded. This mode requires
 every routed bank to be STQ, host or disk residency and `--expert-dma-share 1`; hot placement,
 mixed STQ/GGUF banks and `--fast-prefill` are refused. `rows` uses eager execution: automatic graph

@@ -182,6 +182,18 @@ void take_rows(const void* rows, B* products, const int* cached, const int* miss
 template <class G>
 void combine(const Layer& layer, const B* products, const float* weights, B* result, int n,
              int routes, cudaStream_t stream);
+// Reduce a compact BF16 down band over the route weights in FP32, in the same pair order as
+// combine(). `output` has `full_rows` per token; `first` is the band's offset in that plane.
+template <class G>
+void reduce_band(const B* products, const float* weights, float* output, int n, int routes,
+                 int full_rows, int first, int band_rows, cudaStream_t stream);
+// Finish the normalization of FP32 weighted latent sums produced by reduce_band().
+template <class G>
+void finish_combine(const Layer& layer, const float* values, B* result, int n,
+                    cudaStream_t stream);
+// Scatter compact FP32 token bands into a full FP32 latent plane at `first`.
+void scatter_float_rows(const float* rows, float* output, int n, int full_rows, int first,
+                        int band_rows, cudaStream_t stream);
 template <class G>
 void grouped_experts(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,

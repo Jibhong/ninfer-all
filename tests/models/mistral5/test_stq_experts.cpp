@@ -133,6 +133,64 @@ void scatter_case() {
 }
 
 template <class G>
+void combine_case() {
+    constexpr int n = 3, routes = 4, latent = G::latent, pairs = n * routes;
+    std::vector<B> products(std::size_t(pairs) * latent), norms(latent);
+    std::vector<float> weights(pairs);
+    for (std::size_t i = 0; i < products.size(); ++i) {
+        products[i] = B(float(int(i % 29) - 14) * 0.25F);
+    }
+    for (std::size_t i = 0; i < weights.size(); ++i) {
+        weights[i] = float(int(i % 7) - 3) * 0.125F;
+    }
+    for (std::size_t i = 0; i < norms.size(); ++i) { norms[i] = B(float(int(i % 11) + 1) * 0.05F); }
+
+    DeviceBuffer product_buffer = test::to_device(products),
+                 weight_buffer = test::to_device(weights), norm_buffer = test::to_device(norms),
+                 expected_buffer(std::size_t(n) * latent * sizeof(B)),
+                 actual_buffer(std::size_t(n) * latent * sizeof(B)),
+                 values_buffer(std::size_t(n) * latent * sizeof(float));
+    Layer layer{};
+    layer.latent_norm = norm_buffer.p;
+    k::combine<G>(layer, product_buffer.p, weight_buffer.p, expected_buffer.p, n, routes, nullptr);
+    std::vector<B> expected(std::size_t(n) * latent), actual(expected.size());
+    expected_buffer.copy_to_host(expected.data(), expected_buffer.bytes);
+
+    const std::array<std::pair<int, int>, 2> bands{std::pair{0, latent / 2},
+                                                   std::pair{latent / 2, latent - latent / 2}};
+    std::array<DeviceBuffer, 2> compact, partial;
+    for (bool compact_output : {false, true}) {
+        values_buffer.fill(0);
+        for (std::size_t i = 0; i < bands.size(); ++i) {
+            const auto [first, count] = bands[i];
+            std::vector<B> host(std::size_t(pairs) * count);
+            for (int p = 0; p < pairs; ++p) {
+                for (int r = 0; r < count; ++r) {
+                    host[std::size_t(p) * count + r] =
+                        products[std::size_t(p) * latent + first + r];
+                }
+            }
+            compact[i] = test::to_device(host);
+            partial[i] = DeviceBuffer(std::size_t(n) * count * sizeof(float));
+            if (compact_output) {
+                k::reduce_band<G>(compact[i].p, weight_buffer.p, partial[i].p, n, routes, count, 0,
+                                  count, nullptr);
+                k::scatter_float_rows(partial[i].p, values_buffer.p, n, latent, first, count,
+                                      nullptr);
+            } else {
+                k::reduce_band<G>(compact[i].p, weight_buffer.p, values_buffer.p, n, routes, latent,
+                                  first, count, nullptr);
+            }
+        }
+        k::finish_combine<G>(layer, values_buffer.p, actual_buffer.p, n, nullptr);
+        actual_buffer.copy_to_host(actual.data(), actual_buffer.bytes);
+        expect(std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(B)) == 0,
+               std::string(G::name) + (compact_output ? " compact" : " direct") +
+                   " distributed combine differs from combine()");
+    }
+}
+
+template <class G>
 void run(const std::vector<int>& rates, int n, std::uint32_t seed) {
     constexpr int latent = G::latent, width = G::width;
     std::mt19937 rng(seed);
@@ -420,6 +478,8 @@ int main() {
     if (ninfer::test::cuda_unavailable(err) || (err == cudaSuccess && !devices)) { return 77; }
     try {
         scatter_case();
+        combine_case<Nano>();
+        combine_case<Flash>();
         const std::vector<int> one{40}, several{32, 44, 64};
         for (int n : {1, 3, 24}) {
             run<Nano>(one, n, std::uint32_t(n));

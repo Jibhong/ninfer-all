@@ -321,6 +321,7 @@ struct Core : Products {
         DeviceBuffer local, intermediate, workspace; // its pairs' IDs, up products, grouping
         ExpertDelivery::Call call; // its row-split delivery call
         void* row_input = nullptr; // its current exchange input (latent rows, then middle codes)
+        const float* row_weights = nullptr; // route weights received with the first exchange input
         // Beside an elastic expert cache the three hold kept_tokens' pairs, enough for decoding and
         // verification; a wider prompt call borrows them for its chunk from this device's own
         // cache (lend_peers(), give_back_peers()), `lent` while it runs.
@@ -346,6 +347,7 @@ struct Core : Products {
     std::unique_ptr<ExpertParallelExchange> exchange, middle_exchange;
     DeviceBuffer pack, local; // rank 0's input of a call and its pairs' IDs
     DeviceBuffer row_part;    // rank 0's compact output-row band in row-split mode
+    DeviceBuffer row_values;  // rank 0's full FP32 weighted latent sums in row-split mode
     std::vector<ExpertRowBand> row_up, row_down; // output-row bands by rank
     std::size_t row_slot = 0; // the first row-split exchange's current slot
 
@@ -911,21 +913,25 @@ struct Core : Products {
         reserve(tokens, span_tokens * sizeof(int));
         reserve(streams, std::size_t(borrows ? kept_tokens : span_tokens) * span_row);
         if (!ranges.empty()) {
-            reserve(pack, input_bytes(int(n)));
+            reserve(pack, options.expert_row_split ? row_input_bytes(int(n)) : input_bytes(int(n)));
             reserve(local, n * routes * sizeof(int));
-            if (options.expert_row_split) { reserve(row_part, row_part_bytes(int(n))); }
-            const std::size_t exchange_input = input_bytes(int(n));
+            if (options.expert_row_split) {
+                reserve(row_part, row_part_bytes(int(n)));
+                reserve(row_values, std::size_t(n) * latent * sizeof(float));
+            }
+            const std::size_t exchange_input = options.expert_row_split
+                                                   ? row_input_bytes(int(n))
+                                                   : input_bytes(int(n));
             const std::size_t exchange_part  = options.expert_row_split
-                                                   ? row_part_bytes(int(n), false)
+                                                   ? row_part_bytes(int(n))
                                                    : std::size_t(n) * routes * latent * sizeof(B);
             exchange = std::make_unique<ExpertParallelExchange>(
                 device, exchange_input, exchange_part, false, graph_waits);
             if (options.expert_row_split) {
-                // The second phase has its own input and receive buffers. Reusing one exchange's
-                // receive buffer for the down replies could overwrite the first phase's parts while
-                // their scatter kernels are still queued on rank 0.
+                // The second phase has its own input and receive buffers. Its replies are FP32
+                // weighted latent-band sums, not the BF16 down-product rows of the first design.
                 middle_exchange = std::make_unique<ExpertParallelExchange>(
-                    device, middle_bytes(int(n)), row_part_bytes(int(n), true), false, graph_waits);
+                    device, middle_bytes(int(n)), row_z_bytes(int(n)), false, graph_waits);
             }
             peers.resize(device.size());
             for (std::size_t r = 1; r < peers.size(); ++r) {
@@ -1399,6 +1405,12 @@ struct Core : Products {
         return std::size_t(n) * (latent * sizeof(B) + routes * sizeof(int));
     }
 
+    // Row splitting also sends the route weights: every rank reduces its own down band before
+    // returning a partial latent sum. The weights are only pairs * sizeof(float) of extra input.
+    std::size_t row_input_bytes(int n) const {
+        return input_bytes(n) + std::size_t(n) * routes * sizeof(float);
+    }
+
     // The complete quantized middle sent in the second row-split exchange phase. Its codes and
     // scales retain stq_expert_input()'s aligned layout, including the padding between them.
     std::size_t middle_bytes(int n) const {
@@ -1436,6 +1448,16 @@ struct Core : Products {
     }
     std::size_t row_part_bytes(int n) const {
         return std::max(row_part_bytes(n, false), row_part_bytes(n, true));
+    }
+
+    // The largest FP32 weighted latent-band sum a peer returns in the second exchange. The first
+    // exchange's part buffers are large enough for both its up products and the down products that
+    // reuse them; the second exchange's part buffers hold these FP32 sums.
+    std::size_t row_z_bytes(int n) const {
+        std::uint64_t rows = 0;
+        for (const auto& band : row_down) { rows = std::max(rows, band.rows); }
+        if (rows == 0) { throw std::logic_error("Mistral 5 row-split bands are not planned"); }
+        return std::size_t(n) * rows * sizeof(float);
     }
 
     // Each device's experts: in proportion to --tensor-split, or so that every device's misses
@@ -2521,19 +2543,24 @@ struct Core : Products {
     void row_route(const Layer& l, const B* down, const int* ids, int n) {
         const std::size_t pairs = std::size_t(n) * routes;
         const std::size_t rows  = std::size_t(n) * latent * sizeof(B);
+        const std::size_t bytes = row_input_bytes(n);
         auto* in                = static_cast<std::byte*>(pack.p);
         CUDA_CHECK(cudaMemcpyAsync(in, down, rows, cudaMemcpyDeviceToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(in + rows, ids, pairs * sizeof(int), cudaMemcpyDeviceToDevice,
                                    stream));
-        row_slot = exchange->send(pack.p, input_bytes(n), stream);
+        CUDA_CHECK(cudaMemcpyAsync(in + rows + pairs * sizeof(int), weights.p,
+                                   pairs * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        row_slot = exchange->send(pack.p, bytes, stream);
         call     = delivery->begin(l.bank, ids, std::uint32_t(pairs), stream);
         for (std::size_t r = 1; r < peers.size(); ++r) {
             RankBinding bind(device, r);
             Peer& peer = peers[r];
             auto* input = static_cast<std::byte*>(
-                exchange->receive(r, input_bytes(n), row_slot, peer.stream));
+                exchange->receive(r, bytes, row_slot, peer.stream));
             peer.row_input = input;
-            auto* mine     = peer.ids();
+            peer.row_weights =
+                reinterpret_cast<const float*>(input + rows + pairs * sizeof(int));
+            auto* mine = peer.ids();
             CUDA_CHECK(cudaMemcpyAsync(mine, input + rows, pairs * sizeof(int),
                                        cudaMemcpyDeviceToDevice, peer.stream));
             peer.call = peer.delivery->begin(l.bank, mine, std::uint32_t(pairs), peer.stream);
@@ -2584,12 +2611,11 @@ struct Core : Products {
                              ops::StqRowsOut::Bf16, on);
     }
 
-    // The row-split MoE call. The existing combine runs only after complete down rows have been
-    // assembled, so its expert order and floating-point operations are unchanged.
+    // The row-split MoE call. Each rank reduces its own down band in the original route order;
+    // rank 0 assembles the FP32 latent sums and finishes the same normalization as combine().
     void row_routed_experts(const Layer& l, const B* down, B* sum, B* tmp, int n) {
         const int pairs = n * routes;
         const int* ids  = static_cast<const int*>(indices.p);
-        B* products     = tmp + std::int64_t(pairs) * width;
         // Narrow calls keep the delivery's cached/missing split: cached bands run before the
         // await, missing bands after it. Other calls await once and compute every global ID.
         const bool split = staged(n);
@@ -2650,6 +2676,14 @@ struct Core : Products {
                           static_cast<B*>(row_part.p), routing.p, n, stream,
                           split ? nullptr : &up_routing[0]);
 
+        // Each rank reduces its own down band over the routes in FP32. Rank 0 writes its band
+        // directly into the full latent plane; peers return compact FP32 bands instead of BF16
+        // pair rows. The route weights came with the first exchange input.
+        auto* values = static_cast<float*>(row_values.p);
+        kernels::reduce_band<G>(static_cast<const B*>(row_part.p),
+                                static_cast<const float*>(weights.p), values, n, routes, latent,
+                                int(row_down[0].first), int(row_down[0].rows), stream);
+
         const std::size_t slot = middle_exchange->send(middle.codes, middle_bytes(n), stream);
         for (std::size_t r = 1; r < peers.size(); ++r) {
             RankBinding bind(device, r);
@@ -2660,22 +2694,24 @@ struct Core : Products {
             const ops::StqExpertInput received{
                 reinterpret_cast<const std::int8_t*>(input),
                 reinterpret_cast<const float*>(input + aligned(std::size_t(pairs) * width))};
+            // The first exchange's part buffer held the up band and is free now; the second
+            // exchange's part buffer receives this rank's compact FP32 weighted sum for reply.
             row_down_products(l, r, peer.delivery->tables(l.bank), peer.ids(), received,
-                              static_cast<B*>(middle_exchange->part(r)), peer.grouping(), n,
+                              static_cast<B*>(exchange->part(r)), peer.grouping(), n,
                               peer.stream, split ? nullptr : &up_routing[r]);
-            middle_exchange->reply(r, std::size_t(pairs) * row_down[r].rows * sizeof(B), slot,
+            kernels::reduce_band<G>(static_cast<const B*>(exchange->part(r)), peer.row_weights,
+                                    static_cast<float*>(middle_exchange->part(r)), n, routes,
+                                    int(row_down[r].rows), 0, int(row_down[r].rows), peer.stream);
+            middle_exchange->reply(r, std::size_t(n) * row_down[r].rows * sizeof(float), slot,
                                    peer.stream);
         }
-        const auto down_parts = middle_exchange->collect(stream);
-        kernels::scatter_stq_rows(static_cast<const B*>(row_part.p), products, ids, pairs, latent,
-                                  int(row_down[0].first), int(row_down[0].rows), stream);
+        const auto z_parts = middle_exchange->collect(stream);
         for (std::size_t r = 1; r < peers.size(); ++r) {
-            kernels::scatter_stq_rows(static_cast<const B*>(down_parts[r - 1]), products, ids,
-                                      pairs, latent, int(row_down[r].first),
-                                      int(row_down[r].rows), stream);
+            kernels::scatter_float_rows(static_cast<const float*>(z_parts[r - 1]), values, n,
+                                        latent, int(row_down[r].first), int(row_down[r].rows),
+                                        stream);
         }
-        kernels::combine<G>(l, products, static_cast<const float*>(weights.p), sum, n, routes,
-                            stream);
+        kernels::finish_combine<G>(l, values, sum, n, stream);
     }
 
     void route(const Layer& l, const B* in, B* down, int n) {

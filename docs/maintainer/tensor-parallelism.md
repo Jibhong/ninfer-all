@@ -820,15 +820,18 @@ DSpark rounds draft there by default ([measurements](https://iamwavecut.github.i
   routes, each rank computes its compact BF16 `ClampedRelu2` up band, and rank 0 scatters the bands
   into the full intermediate. Rank 0 quantizes that complete middle once, sends its complete INT8
   codes and FP32 scales in a second, independent exchange, and each rank computes its down band.
-  Complete down rows are scattered before the existing ordered `combine()`. Host or disk residency
-  is preserved, and `--expert-dma-share 1` is required because the existing CPU product consumes
+  Each rank then reduces its own band over the route weights in FP32, in the original pair order;
+  peers return compact weighted latent-band sums instead of BF16 pair rows. Rank 0 assembles those
+  sums and finishes the same normalization as `combine()`. The route weights travel with the first
+  exchange input. Host or disk residency is preserved, and `--expert-dma-share 1` is required because
+  the existing CPU product consumes
   whole experts. Without `--tensor-split`, row bands are equal; no measured row-band split is
   claimed. Hot/device placement and `--fast-prefill` are refused; mixed STQ/GGUF banks are
   refused rather than silently partly split. Every rank currently keeps whole-expert delivery/cache
   metadata for all global IDs, and each call has two exchange phases; those costs and the overlap of
   delivery with computation need measurement. `rows` resolves automatic CUDA Graph mode to off and
-rejects an explicit graph request until capture and replay are qualified. Numerical and multi-GPU performance
-  qualification is not complete yet, so no row-mode speed or bit-equivalence claim is published.
+  rejects an explicit graph request until capture and replay are qualified. Numerical and multi-GPU
+  performance qualification is not complete yet, so no row-mode speed or bit-equivalence claim is published.
 
 Measured on 2x RTX 3090 (Vast, PCIe 4.0 x16, no peer access, so the mapped host transport;
 2026-10-26; `scripts/pods/serve_ab.py`, greedy, four short prompts of 256 tokens and a prompt of

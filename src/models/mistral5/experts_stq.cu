@@ -56,6 +56,18 @@ __global__ void scatter_stq_rows_kernel(const uint4* __restrict__ rows,
     output[target] = rows[source];
 }
 
+__global__ void scatter_float_rows_kernel(const uint4* __restrict__ rows,
+                                          uint4* __restrict__ output, int full_rows, int first,
+                                          int band_rows) {
+    const int chunks = band_rows / 4; // four FP32 values a uint4
+    const int chunk = int(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (chunk >= chunks) { return; }
+    const int t = blockIdx.y;
+    const std::int64_t source = std::int64_t(t) * chunks + chunk;
+    const std::int64_t target = std::int64_t(t) * (full_rows / 4) + first / 4 + chunk;
+    output[target] = rows[source];
+}
+
 } // namespace
 
 template <class G>
@@ -146,6 +158,21 @@ void scatter_stq_rows(const B* rows, B* output, const int* ids, int pairs, int f
     scatter_stq_rows_kernel<<<unsigned((count + 255) / 256), 256, 0, stream>>>(
         reinterpret_cast<const uint4*>(rows), reinterpret_cast<uint4*>(output), ids, pairs,
         full_rows, first, band_rows);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void scatter_float_rows(const float* rows, float* output, int n, int full_rows, int first,
+                        int band_rows, cudaStream_t stream) {
+    if (!rows || !output || n <= 0 || full_rows <= 0 || band_rows <= 0 || first < 0 ||
+        full_rows % 16 != 0 || first % 16 != 0 || band_rows % 16 != 0 || first > full_rows ||
+        band_rows > full_rows - first) {
+        throw std::invalid_argument("scatter_float_rows: whole 16-row bands inside the output rows");
+    }
+    const int chunks = band_rows / 4;
+    const dim3 blocks((chunks + 255) / 256, n);
+    scatter_float_rows_kernel<<<blocks, 256, 0, stream>>>(
+        reinterpret_cast<const uint4*>(rows), reinterpret_cast<uint4*>(output), full_rows, first,
+        band_rows);
     CUDA_CHECK(cudaGetLastError());
 }
 

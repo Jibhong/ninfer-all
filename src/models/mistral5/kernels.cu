@@ -302,6 +302,44 @@ __global__ void combine_kernel(const B* products, const float* weights, Weight n
     }
 }
 
+// The weighted part of combine() for one compact down band. The loop and FP32 operations are
+// intentionally identical to combine_kernel(): every latent element belongs to one band, so no
+// cross-rank addition is needed before the final normalization.
+template <class G>
+__global__ void reduce_band_kernel(const B* __restrict__ products,
+                                   const float* __restrict__ weights, float* __restrict__ output,
+                                   int routes, int full_rows, int first, int band_rows) {
+    const int local = int(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (local >= band_rows) { return; }
+    const int t = blockIdx.y;
+    float z = 0.f;
+    for (int k = 0; k < routes; ++k) {
+        const int pair = t * routes + k;
+        z += weights[pair] * get(products, pair * band_rows + local);
+    }
+    output[t * full_rows + first + local] = z;
+}
+
+// Finish combine() after its weighted values have been assembled in FP32. The reduction order and
+// rounding are the same as combine_kernel(), including its warp reduction of sq.
+template <class G>
+__global__ void finish_combine_kernel(const float* __restrict__ values, Weight norm, B* y) {
+    constexpr int latent = G::latent, turns = latent / 256;
+    const int t = blockIdx.x;
+    float vals[turns], sq = 0.f;
+    for (int j = 0; j < turns; ++j) {
+        const int i = j * 256 + threadIdx.x;
+        const float z = values[t * latent + i];
+        vals[j] = z;
+        sq += z * z;
+    }
+    const float inv = rsqrtf(reduce(sq) / latent + 1e-5f);
+    for (int j = 0; j < turns; ++j) {
+        const int i = j * 256 + threadIdx.x;
+        y[t * latent + i] = __float2bfloat16_rn(vals[j] * inv * get(norm, i));
+    }
+}
+
 // Keep the last three raw projections, independent of prompt chunk boundaries. A block takes 256
 // channels of the queries, the keys or the values: a launch for each would cost more than its work.
 // `trail` + t * stride: the three rows that token t + 1 convolves with, for every token but the
@@ -944,6 +982,26 @@ void combine(const Layer& l, const B* products, const float* weights, B* result,
 }
 
 template <class G>
+void reduce_band(const B* products, const float* weights, float* output, int n, int routes,
+                 int full_rows, int first, int band_rows, cudaStream_t stream) {
+    if (!products || !weights || !output || n <= 0 || routes <= 0 || full_rows <= 0 ||
+        first < 0 || band_rows <= 0 || first > full_rows || band_rows > full_rows - first) {
+        throw std::invalid_argument("reduce_band: invalid products, weights, or output band");
+    }
+    const dim3 blocks((band_rows + 255) / 256, n);
+    reduce_band_kernel<G><<<blocks, 256, 0, stream>>>(
+        products, weights, output, routes, full_rows, first, band_rows);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <class G>
+void finish_combine(const Layer& l, const float* values, B* result, int n, cudaStream_t stream) {
+    if (!values || !result || n <= 0) { throw std::invalid_argument("finish_combine: invalid input"); }
+    finish_combine_kernel<G><<<n, 256, 0, stream>>>(values, l.latent_norm, result);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <class G>
 void delta(const Layer& l, Delta d, B* conv, float* state, void* workspace, int n, Trail trail,
            cudaStream_t stream) {
     constexpr int heads = G::heads, q = heads * key, k = 3 * q, v = 3 * heads * value;
@@ -1212,6 +1270,9 @@ void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream) {
     template void expert_products<G>(const Layer&, const void* const*, int, const int*, const B*,  \
                                      B*, B*, void*, int, int, cudaStream_t, bool);                 \
     template void combine<G>(const Layer&, const B*, const float*, B*, int, int, cudaStream_t);    \
+    template void reduce_band<G>(const B*, const float*, float*, int, int, int, int, int,          \
+                                 cudaStream_t);                                                     \
+    template void finish_combine<G>(const Layer&, const float*, B*, int, cudaStream_t);            \
     template void delta<G>(const Layer&, Delta, B*, float*, void*, int, Trail, cudaStream_t);      \
     template void attend<G>(Attention, void*, const int*, int, int, float*, int, cudaStream_t);    \
     template void attend_sealed<G>(Attention, void*, const PagedKVLayerView&, const int*, int,     \
